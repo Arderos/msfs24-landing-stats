@@ -162,6 +162,10 @@ internal sealed partial class LandingEpisodeCoordinator
     private double _episodeStartTime;
     private double? _lastContactTime;
     private readonly TelemetryContactContinuity _contactContinuity = new TelemetryContactContinuity();
+    private readonly LandingRolloutContinuity _rollout = new LandingRolloutContinuity();
+    private readonly List<RecordedLandingContact> _recordedContacts = new List<RecordedLandingContact>();
+    private Guid _landingId;
+    private int _landingContactNumber;
     private bool _previousOnGround = true;
     private bool _armed = true;
     private string _simulator = "MSFS";
@@ -179,7 +183,11 @@ internal sealed partial class LandingEpisodeCoordinator
         // Source control can begin while paused, inactive or awaiting replay
         // classification. Retain the interruption before any of those paths
         // withhold this row from the live contact detector.
-        if (TelemetryContactPhysics.IsBlocked(sample)) _contactContinuity.Observe(sample);
+        if (TelemetryContactPhysics.IsBlocked(sample))
+        {
+            _contactContinuity.Observe(sample);
+            _rollout.Reset();
+        }
         // Decide before clocks, contact witnesses, pre-roll or RAW can consume a
         // replay frame. The first frozen observation waits for movement proof.
         if (ProcessReplaySource(sample)) return;
@@ -241,6 +249,7 @@ internal sealed partial class LandingEpisodeCoordinator
             {
                 _contactContinuity.Reset();
                 _lastKinematicFrame = null;
+                _rollout.Reset();
             }
             return;
         }
@@ -304,6 +313,7 @@ internal sealed partial class LandingEpisodeCoordinator
         }
 
         var isContact = _contactContinuity.Observe(sample);
+        var continuesRollout = _rollout.Observe(sample, isContact, _contactContinuity.RolloutInterrupted);
         var rejectedContact = sample.OnGround && !_previousOnGround && !isContact;
         // A rejected flag transition is relevant only if recent active flight
         // could have ended here. Loading/ground chatter alone must not create
@@ -343,8 +353,9 @@ internal sealed partial class LandingEpisodeCoordinator
                 return;
             }
         }
-        if (isContact)
+        if (isContact && _episodeSamples != null)
         {
+            RecordContactMembership(sample, continuesRollout);
             _lastContactTime = sampleTime;
             _episodeDecisionJournal?.Record(sampleTime, "recorder", "contact_flag_transition",
                 "Observed an airborne-to-ground flag transition; restart post-contact capture from this contact.",
@@ -404,6 +415,17 @@ internal sealed partial class LandingEpisodeCoordinator
         }
     }
 
+    private void RecordContactMembership(TelemetrySample sample, bool continuesRollout)
+    {
+        if (!continuesRollout || _landingId == Guid.Empty)
+        {
+            _landingId = StableRuntimeIdentity.Segment(_activePersistentId, sample.Sequence, _recordedContacts.Count);
+            _landingContactNumber = 0;
+        }
+        _recordedContacts.Add(new RecordedLandingContact(sample.Sequence, TimeOf(sample), sample.FlightSegment,
+            _landingId, checked(++_landingContactNumber)));
+    }
+
     private void UpdateAircraftGroundState(bool onGround)
     {
         if (_aircraftOnGround == onGround)
@@ -423,6 +445,7 @@ internal sealed partial class LandingEpisodeCoordinator
         _activePersistentId = StableRuntimeIdentity.Episode(_captureSessionId, _activeEpisodeId);
         _episodeSimulator = _simulator; _episodeAircraftTitle = _aircraftTitle; _episodeAircraftType = _aircraftType; _episodeAircraftModel = _aircraftModel;
         _episodeControlSources = _controlInputSources().ToArray();
+        _recordedContacts.Clear();
         _episodeSamples = new List<TelemetrySample>(_preRoll.Count + 4096);
         foreach (var sample in _preRoll)
         {
@@ -490,6 +513,14 @@ internal sealed partial class LandingEpisodeCoordinator
         {
             // SIM_FRAME can continue while the simulator clock is paused. Keep the
             // newest numeric state while preserving discrete contact/source boundaries.
+            if (_recordedContacts.Count != 0)
+            {
+                var latest = _recordedContacts[_recordedContacts.Count - 1];
+                var previous = _episodeSamples[_episodeSamples.Count - 1];
+                if (previous.OnGround && latest.Sequence == previous.Sequence && latest.Time == TimeOf(previous))
+                    _recordedContacts[_recordedContacts.Count - 1] = new RecordedLandingContact(
+                        sample.Sequence, TimeOf(sample), sample.FlightSegment, latest.LandingId, latest.Number);
+            }
             _episodeSamples[_episodeSamples.Count - 1] = sample;
             if (_episodeCoalescedFrameCount < int.MaxValue) _episodeCoalescedFrameCount++;
             return;
@@ -549,7 +580,9 @@ internal sealed partial class LandingEpisodeCoordinator
                 runwayFacilitiesTask: diagnosticOnly ? null : _facilities.RunwayTask,
                 isDiagnosticOnly: diagnosticOnly,
                 facilitiesTask: diagnosticOnly ? null : _facilities.SnapshotTask,
-                initialFacilities: diagnosticOnly ? null : _facilities.CurrentSnapshot(), persistentId: persistentId);
+                initialFacilities: diagnosticOnly ? null : _facilities.CurrentSnapshot(), persistentId: persistentId,
+                recordedContacts: _recordedContacts.ToArray());
+        _recordedContacts.Clear();
         foreach (var completed in _rejectedContactBatcher.Accept(completedEpisode, _utcNow()))
             EpisodeCompleted?.Invoke(this, completed);
 
@@ -568,6 +601,7 @@ internal sealed partial class LandingEpisodeCoordinator
         _activeEpisodeId = 0;
         _activePersistentId = Guid.Empty;
         _lastContactTime = null;
+        _recordedContacts.Clear();
     }
 
     internal void CompleteEpisodeWithReason(string reason, bool refreshAirportFacilities = true)
@@ -611,6 +645,9 @@ internal sealed partial class LandingEpisodeCoordinator
     internal void ResetFlightDetection()
     {
         FlushRejectedContacts();
+        _rollout.Reset();
+        _landingId = Guid.Empty;
+        _landingContactNumber = 0;
         _axisElevatorResetHostSeconds = _hostSeconds();
         _lastKinematicFrame = null;
         _preRoll.Clear();

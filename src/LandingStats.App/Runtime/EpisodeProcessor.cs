@@ -65,6 +65,7 @@ internal sealed class EpisodeProcessor
         // geometry analysis was running, and this stale snapshot must not win.
         var facilities = AirportMetadata.Merge(knownFacilities, eventArgs.AirportFacilities);
 
+        var recordedContacts = new RecordedLandingContactIndex(eventArgs.RecordedContacts);
         var savedRecords = new List<LandingRecord>();
         var anyReplay = false;
         var anyAnalyzed = false;
@@ -113,6 +114,8 @@ internal sealed class EpisodeProcessor
                 geometrySnapshot = AnalysisGeometrySnapshot.Capture(segment, analysisOptions, resolution.Outcome);
             }
             analysisOptions.DecisionJournal = journal;
+            analysisOptions.RecordedContactNumber = frame =>
+                recordedContacts.Find(frame.Sequence, frame.FlightSegment, TelemetryAnalysisFrames.TimeOf(frame))?.Number;
             var touchdowns = TouchdownAnalysis.Analyze(segment, analysisOptions, contactContinuity);
             var segmentIdentity = segmentId.ToString("N");
             foreach (var touchdown in touchdowns)
@@ -123,7 +126,9 @@ internal sealed class EpisodeProcessor
                     contactCount: touchdowns.Where(contact => contact.EpisodeNumber == touchdown.EpisodeNumber).Max(contact => contact.ContactNumber),
                     timestampUtc: episodeTimestampUtc,
                     episodeEndSimulationTimeSeconds: TelemetryAnalysisFrames.TimeOf(segment[segment.Count - 1]));
-                record.RecordingEpisodeId = segmentIdentity + ":" + touchdown.EpisodeNumber.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var liveContact = recordedContacts.Find(touchdown.Sequence, segment[0].FlightSegment, touchdown.SimulationTimeSeconds);
+                record.RecordingEpisodeId = liveContact?.LandingId.ToString("N")
+                    ?? segmentIdentity + ":" + touchdown.EpisodeNumber.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 record.Id = StableRuntimeIdentity.Contact(segmentId, touchdown.Sequence, touchdown.ContactNumber).ToString("N");
                 record.AnalysisGeometry = geometrySnapshot.Copy();
                 record.Simulator = eventArgs.Simulator;

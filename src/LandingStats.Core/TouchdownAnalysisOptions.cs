@@ -41,6 +41,9 @@ public sealed class TouchdownAnalysisOptions
     /// <summary>Geometry derivation revision. Archived snapshots explicitly retain their original revision.</summary>
     public TelemetryDatumCalibrationVersion DatumCalibrationVersion { get; set; } = TelemetryDatumCalibrationVersion.BankedRotation;
 
+    /// <summary>Live ordinals can carry a landing across bounded recording files.</summary>
+    public Func<TelemetrySample, int?>? RecordedContactNumber { get; set; }
+
     /// <summary>Optional diagnostic sink; it does not affect any analysis decision.</summary>
     public TelemetryDecisionJournal? DecisionJournal { get; set; }
 

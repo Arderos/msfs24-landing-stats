@@ -25,7 +25,7 @@ internal sealed partial class LandingEpisodeCoordinator
     internal byte[] CaptureCheckpoint()
     {
         using var stream = new MemoryStream(); using var writer = new BinaryWriter(stream);
-        writer.Write(0x3943454c); writer.Write(_captureSessionId.ToByteArray()); writer.Write(_stopped);
+        writer.Write(0x4143454c); writer.Write(_captureSessionId.ToByteArray()); writer.Write(_stopped);
         writer.Write(_nextEpisodeId); writer.Write(_activeEpisodeId); writer.Write(_activePersistentId.ToByteArray());
         writer.Write(_episodeSamples != null); if (_episodeSamples != null) RuntimeCheckpointCodec.WriteSamples(writer, _episodeSamples);
         RuntimeCheckpointCodec.WriteJournal(writer, _episodeDecisionJournal);
@@ -54,6 +54,10 @@ internal sealed partial class LandingEpisodeCoordinator
         _contactContinuity.WriteCumulativeCheckpoint(writer);
         _contactContinuity.WriteGroundRevisionCheckpoint(writer);
         _contactContinuity.WritePauseCheckpoint(writer);
+        writer.Write(_rollout.FlightSegment); writer.Write(_rollout.LastGroundTime);
+        writer.Write(_landingId.ToByteArray()); writer.Write(_landingContactNumber);
+        writer.Write(_recordedContacts.Count);
+        foreach (var contact in _recordedContacts) contact.Write(writer);
         return stream.ToArray();
     }
     internal static LandingEpisodeCoordinator RestoreCheckpoint(byte[] bytes, IEpisodeFacilityPort facilities, Func<double> hostSeconds,
@@ -69,7 +73,7 @@ internal sealed partial class LandingEpisodeCoordinator
         if (bytes == null || bytes.Length > 192 * 1024 * 1024) throw new InvalidDataException("Coordinator checkpoint exceeds its bound.");
         using var stream = new MemoryStream(bytes, false); using var reader = new BinaryReader(stream);
         var version = reader.ReadInt32();
-        if (version != 0x3143454c && version != 0x3243454c && version != 0x3343454c && version != 0x3443454c && version != 0x3543454c && version != 0x3643454c && version != 0x3743454c && version != 0x3843454c && version != 0x3943454c) throw new InvalidDataException("Unsupported coordinator checkpoint.");
+        if (version != 0x3143454c && version != 0x3243454c && version != 0x3343454c && version != 0x3443454c && version != 0x3543454c && version != 0x3643454c && version != 0x3743454c && version != 0x3843454c && version != 0x3943454c && version != 0x4143454c) throw new InvalidDataException("Unsupported coordinator checkpoint.");
         var capture = new Guid(RuntimeCheckpointCodec.ReadBytes(reader, 16));
         if (capture == Guid.Empty) throw new InvalidDataException("Coordinator checkpoint has no capture session.");
         var value = new LandingEpisodeCoordinator(facilities, hostSeconds, controlSources, utcNow, capture)
@@ -125,14 +129,39 @@ internal sealed partial class LandingEpisodeCoordinator
         if (version >= 0x3743454c) value._contactContinuity.RestoreCumulativeCheckpoint(reader);
         if (version >= 0x3843454c) value._contactContinuity.RestoreGroundRevisionCheckpoint(reader);
         if (version >= 0x3943454c) value._contactContinuity.RestorePauseCheckpoint(reader);
+        if (version >= 0x4143454c)
+        {
+            value._rollout.Restore(reader.ReadInt64(), reader.ReadDouble());
+            value._landingId = new Guid(RuntimeCheckpointCodec.ReadBytes(reader, 16));
+            value._landingContactNumber = RuntimeCheckpointCodec.ReadCount(reader, int.MaxValue);
+            if ((value._landingId == Guid.Empty) != (value._landingContactNumber == 0))
+                throw new InvalidDataException("Invalid landing group checkpoint.");
+            var count = RuntimeCheckpointCodec.ReadCount(reader, value._episodeSamples?.Count ?? 0);
+            for (var i = 0; i < count; i++) value._recordedContacts.Add(RecordedLandingContact.Read(reader));
+        }
         if (double.IsInfinity(value._axisElevatorResetHostSeconds) || value._axisElevatorResetHostSeconds < 0)
             throw new InvalidDataException("Invalid simulator control reset boundary.");
         if (stream.Position != stream.Length || value._nextEpisodeId < 0 || value._activeEpisodeId < 0 || value._activeEpisodeId > value._nextEpisodeId || value._flightSegment < 0 ||
             (value._activeEpisodeId == 0) != (value._episodeSamples == null) || (value._activeEpisodeId == 0) != (value._activePersistentId == Guid.Empty) ||
             (value._activeEpisodeId == 0) != (value._episodeDecisionJournal == null) || (value._lastContactTime.HasValue && value._episodeSamples == null))
             throw new InvalidDataException("Invalid coordinator checkpoint state.");
+        if (version < 0x4143454c && value._episodeSamples != null && value._lastContactTime.HasValue)
+            value.RestoreActiveRollout();
         if (facilities.EpisodeId == value._activeEpisodeId && value._activeEpisodeId != 0)
             facilities.SetDecisionContext(value._episodeDecisionJournal, facilities.DecisionTime);
         return value;
+    }
+
+    // Older checkpoints contain the active capture but no inter-capture landing
+    // identity. Rebuild only from retained physics, without firing recorder events.
+    private void RestoreActiveRollout()
+    {
+        var continuity = new Core.TelemetryContactContinuity();
+        foreach (var sample in Core.TelemetryDeduplicator.Deduplicate(Core.TelemetryAnalysisFrames.Prepare(_episodeSamples!)))
+        {
+            var accepted = continuity.Observe(sample);
+            var continuesRollout = _rollout.Observe(sample, accepted, continuity.RolloutInterrupted);
+            if (accepted) RecordContactMembership(sample, continuesRollout);
+        }
     }
 }

@@ -59,7 +59,7 @@ internal static class TelemetrySpatialGearTopology
     {
         evidence = null!;
         if (points.Length != 3) return false;
-        var contacts = TelemetryContactDetector.Find(samples, 10);
+        var contacts = TelemetryContactDetector.Find(samples);
         if (contacts.Count == 0) return false;
         var start = contacts[0].ContactIndex;
         var endTime = TelemetryAnalysisFrames.TimeOf(samples[start]) + WindowSeconds;

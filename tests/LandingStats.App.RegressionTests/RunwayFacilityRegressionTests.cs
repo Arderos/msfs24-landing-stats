@@ -54,6 +54,7 @@ internal static class RunwayFacilityRegressionTests
         Assert(empty.TryComplete(out rows) && rows.Count == 0, "An explicitly empty completed airport is valid.");
         Assert(!new RunwayFacilityRequest(Airport(), 10).TryComplete(out _), "No airport header is not an empty airport.");
 
+        EqualTimeTrackSamples(runway);
         var record = Record(90);
         Assert(ReferenceEquals(RunwayResolver.Select(record, new[] { runway }), runway), "Measured eastbound track must match eastbound runway.");
         Assert(RunwayResolver.NameForDirection(record, runway) == "09L", "Primary direction name must match ground track.");
@@ -85,6 +86,37 @@ internal static class RunwayFacilityRegressionTests
         RunwayResolver.OffsetMeters(0, 179.999, 0, -179.999, out var east, out var north);
         Assert(east > 200 && east < 230 && north == 0, "Local projection must cross the date line by the short distance.");
         BatchCompletionIsAtomic();
+    }
+
+    private static void EqualTimeTrackSamples(RunwayFacility runway)
+    {
+        var record = Record(270);
+        var airborne = record.Series[4];
+        var grounded = new LandingSeriesPoint
+        {
+            TimeSeconds = airborne.TimeSeconds, OnGround = true, LatitudeDegrees = airborne.LatitudeDegrees,
+            LongitudeDegrees = airborne.LongitudeDegrees - .6 / 111195
+        };
+        record.Series.Insert(5, grounded);
+        Assert(RunwayResolver.TryApply(record, new[] { runway }) && record.Runway == "27R",
+            "A compatible same-time touchdown edge must retain the measured direction.");
+        Assert(record.Series.Count == 8 && ReferenceEquals(record.Series[4], airborne) &&
+            ReferenceEquals(record.Series[5], grounded), "Runway matching must preserve both source observations.");
+
+        grounded.LongitudeDegrees = airborne.LongitudeDegrees - 100 / 111195.0;
+        Assert(RunwayResolver.Select(record, new[] { runway }) == null,
+            "Conflicting positions at one instant must not be bridged.");
+        grounded.LongitudeDegrees = airborne.LongitudeDegrees;
+        grounded.TimeSeconds = airborne.TimeSeconds - .01;
+        Assert(RunwayResolver.Select(record, new[] { runway }) == null, "A reversing clock must still reject the track.");
+        grounded.TimeSeconds = airborne.TimeSeconds;
+        record.Series.RemoveRange(1, 2);
+        Assert(RunwayResolver.Select(record, new[] { runway }) == null, "A repeated timestamp cannot bridge a sampling gap.");
+
+        var stationary = Record(90);
+        foreach (var sample in stationary.Series) sample.LongitudeDegrees = sample.LatitudeDegrees = 0;
+        stationary.Series.Insert(5, stationary.Series[4]);
+        Assert(RunwayResolver.Select(stationary, new[] { runway }) == null, "A stationary track cannot provide a direction.");
     }
 
     private static void BatchCompletionIsAtomic()

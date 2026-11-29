@@ -223,6 +223,7 @@ public partial class MainWindow
             foreach (var detail in contacts)
             {
                 var summary = _landings.First(record => record.Id == detail.Id);
+                detail.KnownContactCount = summary.KnownContactCount;
                 var initial = metadataAtSelection[detail.Id];
                 if (!loadedFromStorage.Contains(detail.Id) ||
                     initial.Airport != summary.Airport || initial.Runway != summary.Runway ||

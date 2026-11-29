@@ -6,7 +6,6 @@ namespace LandingStats.Core;
 
 public static partial class TouchdownAnalysis
 {
-    private const double EpisodeGapSeconds = AnalysisNumericPolicy.EpisodeGapSeconds;
     private const double GWindowAfterSeconds = 2.0;
     private const double LatchUpdateWindowSeconds = 2.0;
     private const double InertialFitWindowSeconds = 0.2;
@@ -89,7 +88,7 @@ public static partial class TouchdownAnalysis
     {
         var journal = options?.DecisionJournal;
         var groundMeasurementBoundaries = new HashSet<int>();
-        var candidates = TelemetryContactDetector.Find(samples, EpisodeGapSeconds, journal, continuity, groundMeasurementBoundaries);
+        var candidates = TelemetryContactDetector.Find(samples, journal, continuity, groundMeasurementBoundaries, options?.RecordedContactNumber);
         samples = PrepareMeasurementFrames(samples, journal, groundMeasurementBoundaries);
         var analysisTime = samples.Count > 0 ? TimeOf(samples[samples.Count - 1]) : 0;
 

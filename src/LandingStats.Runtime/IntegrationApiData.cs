@@ -148,7 +148,10 @@ internal sealed class IntegrationApiData
         {
             var history = _repository.LoadAll(); var ids = new HashSet<string>(history.Select(record => record.Id), StringComparer.Ordinal);
             var pending = _events.MissingHistoryContacts(ids);
-            var candidates = history.Select(record => new HistoryItem(record)).Concat(pending.Select(contact => new HistoryItem(contact)));
+            var pendingCounts = pending.GroupBy(contact => (string)contact["episodeId"]!, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Max(contact => (int)contact["contactCount"]!), StringComparer.Ordinal);
+            var candidates = history.Select(record => new HistoryItem(record,
+                pendingCounts.TryGetValue(EpisodeId(record), out var count) ? count : 0)).Concat(pending.Select(contact => new HistoryItem(contact)));
             var matches = candidates.Where(record => !_repository.IsDeleted(record.Id) && (!from.HasValue || record.TimestampUtc >= from) &&
                 (!to.HasValue || record.TimestampUtc <= to) && (aircraft == null || record.AircraftTitle.IndexOf(aircraft, StringComparison.OrdinalIgnoreCase) >= 0) &&
                 (airport == null || string.Equals(record.Airport, airport, StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -165,12 +168,19 @@ internal sealed class IntegrationApiData
     private sealed class HistoryItem
     {
         private readonly LandingRecord? _record; private readonly JObject? _projected;
-        public HistoryItem(LandingRecord record) { _record = record; Id = record.Id; TimestampUtc = record.TimestampUtc; AircraftTitle = record.AircraftTitle; Airport = record.Airport; }
+        private readonly int _pendingContactCount;
+        public HistoryItem(LandingRecord record, int pendingContactCount) { _record = record; _pendingContactCount = pendingContactCount; Id = record.Id; TimestampUtc = record.TimestampUtc; AircraftTitle = record.AircraftTitle; Airport = record.Airport; }
         public HistoryItem(JObject projected)
         { _projected = projected; Id = (string)projected["id"]!; TimestampUtc = DateTime.Parse((string)projected["timestampUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
             AircraftTitle = (string?)projected["aircraft"]?["title"] ?? ""; Airport = (string?)projected["site"]?["airport"] ?? ""; }
         public string Id { get; } public DateTime TimestampUtc { get; } public string AircraftTitle { get; } public string Airport { get; }
-        public JObject Projection() => _projected ?? ProjectContact(_record!, false);
+        public JObject Projection()
+        {
+            if (_projected != null) return _projected;
+            var result = ProjectContact(_record!, false);
+            result["contactCount"] = Math.Max(_record!.KnownContactCount, _pendingContactCount);
+            return result;
+        }
     }
     private JObject Get(JObject parameters, CancellationToken cancellationToken)
     {
@@ -182,7 +192,12 @@ internal sealed class IntegrationApiData
             var summary = _repository.LoadAll().FirstOrDefault(item => item.Id == id);
             detail = summary == null ? null : LoadCachedDetail(summary);
         }
-        if (detail != null) return ProjectContact(detail, true);
+        if (detail != null)
+        {
+            var result = ProjectContact(detail, true);
+            result["contactCount"] = Math.Max(detail.KnownContactCount, _events.KnownContactCount(EpisodeId(detail)));
+            return result;
+        }
         var episode = _events.FindEpisodeForContact(id); var payload = episode == null ? null : _events.FindEpisode(episode);
         return (JObject?)((JArray?)payload?["contacts"])?.FirstOrDefault(item => (string?)item["id"] == id)?.DeepClone()
             ?? throw new IntegrationApiException("NotFound", "Landing does not exist.");
@@ -190,14 +205,39 @@ internal sealed class IntegrationApiData
     private JObject Episode(JObject parameters, CancellationToken cancellationToken)
     {
         var id = RequiredString(parameters, "id", 128); CheckDeletions(cancellationToken);
-        var projected = _events.FindEpisode(id); if (projected != null) return projected;
+        var projected = _events.FindEpisode(id);
+        var projectedContacts = ((JArray?)projected?["contacts"])?.OfType<JObject>()
+            .ToDictionary(contact => (string)contact["id"]!, StringComparer.Ordinal);
         LandingRecord[] records;
-        using (EnterGate(_repositoryGate, cancellationToken)) records = _repository.LoadAll().Where(record => !_repository.IsDeleted(record.Id) && EpisodeId(record) == id)
+        using (EnterGate(_repositoryGate, cancellationToken)) records = _repository.LoadAll().Where(record => EpisodeId(record) == id &&
+                projectedContacts?.ContainsKey(record.Id) != true && !_repository.IsDeleted(record.Id))
             .Select(record => _repository.LoadDetail(record)).Where(record => record != null).Cast<LandingRecord>().OrderBy(record => record.ContactNumber).ToArray();
+        if (projected != null && projectedContacts != null)
+        {
+            if (records.Length != 0)
+            {
+                IncludeKnownContacts(projected, records.Select(record => ProjectContact(record, true)));
+                projected["metadataReady"] = null; // Older history contacts have no retained readiness revision.
+            }
+            return projected;
+        }
         if (records.Length == 0) throw new IntegrationApiException("NotFound", "Episode does not exist.");
         return new JObject { ["episodeId"] = id, ["revision"] = null, ["timestampUtc"] = Utc(records[0].TimestampUtc), ["metricsReady"] = true,
             ["metadataReady"] = null, ["source"] = "history", ["contacts"] = new JArray(records.Select(record => ProjectContact(record, true))) };
     }
+    // The event projection owns the newest result for its own contact IDs.
+    // Additional contacts may come from a prior capture or the history index.
+    internal static void IncludeKnownContacts(JObject episode, IEnumerable<JObject> additional)
+    {
+        var contacts = additional.Concat(((JArray)episode["contacts"]!).OfType<JObject>())
+            .GroupBy(contact => (string)contact["id"]!, StringComparer.Ordinal)
+            .Select(group => group.Last()).OrderBy(contact => (int)contact["contactNumber"]!).ToArray();
+        var count = contacts.Max(contact => (int)contact["contactCount"]!);
+        foreach (var contact in contacts) contact["contactCount"] = count;
+        episode["timestampUtc"] = contacts[0]["timestampUtc"]!.DeepClone();
+        episode["contacts"] = new JArray(contacts);
+    }
+
     private LandingRecord Detail(JObject parameters, CancellationToken cancellationToken)
     {
         var id = RequiredString(parameters, "id", 128);
@@ -210,7 +250,8 @@ internal sealed class IntegrationApiData
         }
         var episodeId = _events.FindEpisodeForContact(id);
         var payload = episodeId == null ? null : _events.FindEpisode(episodeId);
-        if (Guid.TryParseExact((string?)payload?["captureId"], "N", out var episode))
+        var projected = ((JArray?)payload?["contacts"])?.FirstOrDefault(contact => (string?)contact["id"] == id);
+        if (Guid.TryParseExact((string?)projected?["captureId"] ?? (string?)payload?["captureId"], "N", out var episode))
         {
             var manifest = _store.Read(episode);
             var result = manifest.Stage >= EpisodeWorkStage.ReportReady ? _store.ReadReport(manifest) : _store.ReadAnalysis(manifest);
@@ -225,7 +266,11 @@ internal sealed class IntegrationApiData
     private LandingRecord? LoadCachedDetail(LandingRecord summary)
     {
         var fingerprint = _repository.GetBackupFingerprint(summary);
-        if (_cachedDetail?.Id == summary.Id && _cachedFingerprint == fingerprint) return _cachedDetail;
+        if (_cachedDetail?.Id == summary.Id && _cachedFingerprint == fingerprint)
+        {
+            _cachedDetail.KnownContactCount = summary.KnownContactCount;
+            return _cachedDetail;
+        }
         _cachedDetail = null; _cachedFingerprint = null;
         var record = _repository.LoadDetail(summary); if (record == null) return null;
         var bytes = record.Series.Count * (656L + 17L * (record.RawControllerSourceIndices.Count + record.RawControllerAxesSourceIndices.Count)) +
@@ -319,10 +364,6 @@ internal sealed class IntegrationApiData
                 ["captureEpisodeCount"] = physicalEpisodes.Length,
                 ["timestampUtc"] = Utc(physical.First().TimestampUtc), ["metricsReady"] = true, ["metadataReady"] = metadataReady,
                 ["contacts"] = new JArray(physical.Select(record => ProjectContact(record, true))) };
-            // A single event must fit in one protocol response; never expose an
-            // incomplete multi-contact episode as if it were a coherent result.
-            if (Encoding.UTF8.GetByteCount(payload.ToString(Formatting.None)) > MaximumResponseBytes / 2)
-                throw new InvalidDataException("Episode result exceeds the integration event bound.");
             _events.Publish(physical.Key, physical.First().TimestampUtc, revision, payload);
         }
     }
@@ -444,7 +485,7 @@ internal sealed class IntegrationApiData
             ["aircraft"] = new JObject { ["title"] = record.AircraftTitle, ["type"] = record.AircraftType, ["simulator"] = record.Simulator },
             ["site"] = new JObject { ["airport"] = record.Airport, ["runway"] = record.Runway, ["latitudeDegrees"] = Number(record.TouchdownLatitudeDegrees),
                 ["longitudeDegrees"] = Number(record.TouchdownLongitudeDegrees), ["airportDistanceNauticalMiles"] = Number(record.AirportDistanceNauticalMiles) },
-            ["contactNumber"] = record.ContactNumber, ["contactCount"] = record.ContactCount, ["metrics"] = metrics,
+            ["contactNumber"] = record.ContactNumber, ["contactCount"] = record.KnownContactCount, ["metrics"] = metrics,
             ["quality"] = new JObject { ["surfaceLatchAvailable"] = record.HasSurfaceLatchData, ["inertialExtrapolated"] = record.InertialExtrapolated,
                 ["inertialFitDurationSeconds"] = Number(record.InertialFitDurationSeconds), ["latchUpdateDetected"] = record.LatchUpdateDetected,
                 ["latchUpdateOffsetSeconds"] = Number(record.LatchUpdateOffsetSeconds), ["contactTimeEstimatedFromCompression"] = record.ContactTimeEstimatedFromCompression,
@@ -519,7 +560,7 @@ internal sealed class IntegrationApiData
                 ["offset"] = "Zero-based character offset for sourceEvidenceTimeline and controllerCatalog; item offset for controllerCatalogs and controllerTransitions.",
                 ["sourceEvidenceTimeline"] = "Concatenate data chunks before base64 decoding. metadata includes section totals.",
                 ["controllerCatalog"] = "Select a zero-based catalogIndex, then concatenate data chunks before base64 decoding." },
-            ["eventTypes"] = new JArray("LandingResultAvailable", "LandingResultUpdated"), ["eventRevision"] = "1=analysis committed,2=final metadata committed",
+            ["eventTypes"] = new JArray("LandingResultAvailable", "LandingResultUpdated"), ["eventRevision"] = "1=analysis committed,2=final metadata for a single capture; subsequent rollout updates advance the episode revision; use metadataReady",
             ["resync"] = "On ResyncRequired, capture hello.events cursor, rebuild history with nextCursor, verify streamId unchanged, then replay after the captured cursor. Deletion resets streamId." };
     }
     private static string RequiredString(JObject parameters, string name, int max) => OptionalString(parameters, name, max) ?? throw new IntegrationApiException("InvalidParams", name + " is required.");

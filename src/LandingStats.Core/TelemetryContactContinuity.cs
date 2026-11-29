@@ -19,6 +19,9 @@ public sealed class TelemetryContactContinuity
     public string RejectionReason { get; private set; } = "Ground transition has no airborne evidence in the current active-physics segment.";
     internal bool GroundMeasurementBlocked { get; private set; }
 
+    /// <summary>Ground displacement or pose replacement invalidates the previous rollout.</summary>
+    public bool RolloutInterrupted => GroundMeasurementBlocked || _pauseContinuity.StartsNewMotion;
+
     public bool Observe(TelemetrySample sample)
     {
         GroundMeasurementBlocked = false;
