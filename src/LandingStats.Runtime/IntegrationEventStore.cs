@@ -51,7 +51,7 @@ internal sealed class IntegrationEventStore
                 var sequence = (long?)item["sequence"] ?? 0;
                 if (sequence <= previous || (previous != 0 && sequence != previous + 1) || sequence >= (long)value["nextSequence"]! ||
                     string.IsNullOrEmpty((string?)item["episodeId"]) || ((string)item["episodeId"]!).Length > 256 ||
-                    ((int?)item["revision"] != 1 && (int?)item["revision"] != 2) || !(item["payload"] is JObject) ||
+                    (item["revision"]?.Type != JTokenType.Integer || (int?)item["revision"] < 1) || !(item["payload"] is JObject) ||
                     Encoding.UTF8.GetByteCount(item.ToString(Formatting.None)) > 256 * 1024 ||
                     !DateTime.TryParse((string?)item["timestampUtc"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
                     throw new InvalidDataException();
@@ -90,17 +90,19 @@ internal sealed class IntegrationEventStore
         {
             var current = State;
             var floor = DateTime.Parse((string)current["retentionFloorUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-            var id = episode; var existing = ((JArray)current["events"]!).OfType<JObject>().Where(e => (string?)e["episodeId"] == id).ToArray();
+            var previous = LatestEvent(current, episode);
             // The floor prevents replay of wholly expired episodes. A retained
             // older episode still needs its later metadata revision delivered.
-            if (timestampUtc <= floor && existing.Length == 0) return false;
-            if (existing.Any(e => (int)e["revision"]! >= revision)) return false;
+            if (previous == null && timestampUtc <= floor) return false;
+            if (previous != null && !AdvanceRevision(previous, ref revision, ref payload)) return false;
+            if (Encoding.UTF8.GetByteCount(payload.ToString(Formatting.None)) > IntegrationApiData.MaximumResponseBytes / 2)
+                throw new InvalidDataException("Episode result exceeds the integration event bound.");
             var next = (JObject)current.DeepClone(); var events = (JArray)next["events"]!;
             var sequence = (long)next["nextSequence"]!;
             events.Add(new JObject
             {
                 ["sequence"] = sequence, ["type"] = revision == 1 ? "LandingResultAvailable" : "LandingResultUpdated",
-                ["episodeId"] = id, ["revision"] = revision, ["timestampUtc"] = timestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                ["episodeId"] = episode, ["revision"] = revision, ["timestampUtc"] = timestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
                 ["publishedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture), ["payload"] = payload.DeepClone()
             });
             next["nextSequence"] = checked(sequence + 1);
@@ -117,6 +119,38 @@ internal sealed class IntegrationEventStore
             Save(next); _state = next; return true;
         }
     }
+    // Whole-episode revisions must keep advancing even when a previous capture's
+    // final metadata arrives after a continuation's initial analysis.
+    private static bool AdvanceRevision(JObject previousEvent, ref int revision, ref JObject payload)
+    {
+        var previous = (JObject)previousEvent["payload"]!;
+        var previousRevision = (int)previousEvent["revision"]!;
+        var previousCapture = (string?)previous["captureId"];
+        var capture = (string?)payload["captureId"];
+        var stages = previous["captureRevisions"]?.DeepClone() as JObject;
+        if (capture == null || previousCapture == null || (stages == null && capture == previousCapture))
+            return revision > previousRevision;
+
+        stages ??= new JObject { [previousCapture] = previousRevision };
+        if ((int?)stages[capture] >= revision) return false;
+        stages[capture] = revision;
+        payload = (JObject)payload.DeepClone();
+        payload["captureRevision"] = revision;
+        payload["captureRevisions"] = stages;
+        revision = checked(previousRevision + 1);
+        payload["revision"] = revision;
+        payload["metadataReady"] = stages.Properties().All(stage => (int)stage.Value == 2);
+        foreach (var contact in ((JArray)payload["contacts"]!).OfType<JObject>()) contact["captureId"] = capture;
+        var previousContacts = ((JArray)previous["contacts"]!).OfType<JObject>().Select(contact =>
+        {
+            var copy = (JObject)contact.DeepClone();
+            copy["captureId"] ??= previousCapture;
+            return copy;
+        });
+        IntegrationApiData.IncludeKnownContacts(payload, previousContacts);
+        return true;
+    }
+
     public bool RefreshDeletionFingerprint(string fingerprint)
     {
         lock (_gate)
@@ -154,9 +188,22 @@ internal sealed class IntegrationEventStore
                 ["nextSequence"] = cursor, ["oldestSequence"] = oldest, ["latestSequence"] = next - 1, ["hasMore"] = events.Any(e => (long)e["sequence"]! > cursor) };
         }
     }
+    public int KnownContactCount(string episodeId)
+    {
+        lock (_gate)
+        {
+            var result = LatestEvent(State, episodeId);
+            var contacts = (JArray?)result?["payload"]?["contacts"];
+            return contacts?.OfType<JObject>().Select(contact => (int?)contact["contactCount"] ?? 0).DefaultIfEmpty().Max() ?? 0;
+        }
+    }
+
+    private static JObject? LatestEvent(JObject state, string episodeId) =>
+        ((JArray)state["events"]!).OfType<JObject>().LastOrDefault(e => (string?)e["episodeId"] == episodeId);
+
     public JObject? FindEpisode(string episodeId)
     {
-        lock (_gate) return ((JArray)State["events"]!).OfType<JObject>().LastOrDefault(e => (string?)e["episodeId"] == episodeId)?["payload"]?.DeepClone() as JObject;
+        lock (_gate) return LatestEvent(State, episodeId)?["payload"]?.DeepClone() as JObject;
     }
     public string? FindEpisodeForContact(string id)
     {
@@ -180,7 +227,7 @@ internal sealed class IntegrationEventStore
             var retained = ((JArray)state["events"]!).OfType<JObject>().Where(e => (string?)e["payload"]?["captureId"] == id).ToArray();
             if (retained.Length == 0)
                 return timestamp <= DateTime.Parse((string)state["retentionFloorUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-            var matches = retained.Where(e => (int)e["revision"]! >= revision).ToArray();
+            var matches = retained.Where(e => ((int?)e["payload"]?["captureRevision"] ?? (int)e["revision"]!) >= revision).ToArray();
             if (matches.Length == 0) return false;
             var expected = (int?)matches[0]["payload"]?["captureEpisodeCount"];
             return expected.HasValue && expected > 0 && matches.All(e => (int?)e["payload"]?["captureEpisodeCount"] == expected) &&

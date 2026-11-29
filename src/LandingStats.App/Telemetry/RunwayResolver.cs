@@ -8,6 +8,8 @@ namespace LandingStats.App.Telemetry;
 
 internal static class RunwayResolver
 {
+    private const double MinimumTrackDistanceMeters = 5;
+
     internal static bool TryApply(LandingRecord record, IReadOnlyList<RunwayFacility> facilities, TelemetryDecisionJournal? journal = null)
     {
         if (record.RunwayGeometry != null || record.IsSummaryOnly)
@@ -88,24 +90,36 @@ internal static class RunwayResolver
     private static bool TryTrackHeading(LandingRecord record, out double heading)
     {
         heading = 0;
-        var points = record.Series.Where(point => point.TimeSeconds >= -2 && point.TimeSeconds <= .5).ToArray();
-        if (points.Length < 2) return false;
-        for (var index = 0; index < points.Length; index++)
+        LandingSeriesPoint? first = null, last = null;
+        foreach (var point in record.Series.Where(p => p.TimeSeconds >= -2 && p.TimeSeconds <= .5))
         {
-            var point = points[index];
             if (!point.LatitudeDegrees.HasValue || !point.LongitudeDegrees.HasValue ||
-                !ValidPosition(point.LatitudeDegrees.Value, point.LongitudeDegrees.Value) ||
-                (index > 0 && (point.TimeSeconds <= points[index - 1].TimeSeconds ||
-                               point.TimeSeconds - points[index - 1].TimeSeconds > .5))) return false;
+                !ValidPosition(point.LatitudeDegrees.Value, point.LongitudeDegrees.Value)) return false;
+
+            if (last != null)
+            {
+                var interval = point.TimeSeconds - last.TimeSeconds;
+                if (interval < 0 || interval > .5) return false;
+                if (interval == 0)
+                {
+                    // AIR and GROUND can share an instant. Keep the first position for heading,
+                    // unless the two positions imply a resolvable track displacement in zero time.
+                    OffsetMeters(last.LatitudeDegrees!.Value, last.LongitudeDegrees!.Value,
+                        point.LatitudeDegrees.Value, point.LongitudeDegrees.Value, out var dx, out var dy);
+                    if (dx * dx + dy * dy >= MinimumTrackDistanceMeters * MinimumTrackDistanceMeters) return false;
+                    continue;
+                }
+            }
+            first ??= point;
+            last = point;
         }
-        var first = points[0];
-        var last = points[points.Length - 1];
+        if (first == null || last == null) return false;
         var elapsed = last.TimeSeconds - first.TimeSeconds;
         if (elapsed < .2) return false;
         OffsetMeters(first.LatitudeDegrees!.Value, first.LongitudeDegrees!.Value,
             last.LatitudeDegrees!.Value, last.LongitudeDegrees!.Value, out var east, out var north);
         var distance = Math.Sqrt(east * east + north * north);
-        if (distance < 5 || distance / elapsed > 200) return false;
+        if (distance < MinimumTrackDistanceMeters || distance / elapsed > 200) return false;
         heading = (Math.Atan2(east, north) * 180 / Math.PI + 360) % 360;
         return true;
     }

@@ -14,12 +14,9 @@ internal static class LandingReplayContacts
         // UTC timestamp. New records must share their explicit episode identity;
         // timestamp-based grouping remains only when both records are legacy.
         // Never guess from proximity, airport names or extra OnGround transitions.
-        return new[] { selected }.Concat(records.Where(r => selected.ContactCount > 1 &&
-                r.Id != selected.Id && r.TimestampUtc == selected.TimestampUtc &&
-                SameRecordingEpisode(selected, r) &&
-                r.Simulator == selected.Simulator && r.AircraftTitle == selected.AircraftTitle &&
-                r.AircraftType == selected.AircraftType && r.ContactCount == selected.ContactCount &&
-                r.ContactNumber >= 1 && r.ContactNumber <= selected.ContactCount && r.ContactNumber != selected.ContactNumber))
+        return new[] { selected }.Concat(records.Where(r => r.Id != selected.Id &&
+                r.ContactNumber >= 1 && r.ContactNumber <= r.ContactCount && r.ContactNumber != selected.ContactNumber &&
+                SameRecordingEpisode(selected, r)))
             .GroupBy(r => r.Id).Select(g => g.First()).GroupBy(r => r.ContactNumber)
             .Where(g => g.Count() == 1).Select(g => g.Single()).OrderBy(r => r.ContactNumber).ToArray();
     }
@@ -28,8 +25,12 @@ internal static class LandingReplayContacts
     {
         var selectedHasIdentity = !string.IsNullOrWhiteSpace(selected.RecordingEpisodeId);
         var candidateHasIdentity = !string.IsNullOrWhiteSpace(candidate.RecordingEpisodeId);
-        return selectedHasIdentity == candidateHasIdentity && (!selectedHasIdentity ||
-            string.Equals(selected.RecordingEpisodeId, candidate.RecordingEpisodeId, StringComparison.Ordinal));
+        if (selected.IsImported != candidate.IsImported || selectedHasIdentity != candidateHasIdentity) return false;
+        if (selectedHasIdentity)
+            return string.Equals(selected.RecordingEpisodeId, candidate.RecordingEpisodeId, StringComparison.Ordinal);
+        return selected.ContactCount > 1 && selected.ContactCount == candidate.ContactCount &&
+            selected.TimestampUtc == candidate.TimestampUtc && selected.Simulator == candidate.Simulator &&
+            selected.AircraftTitle == candidate.AircraftTitle && selected.AircraftType == candidate.AircraftType;
     }
 
     internal static IReadOnlyList<Point3D> GroundPositions(LandingRecord selected, LandingReplayTrack track, IEnumerable<LandingRecord> records, TelemetryDecisionJournal? journal = null)
@@ -37,7 +38,7 @@ internal static class LandingReplayContacts
         var result = new List<Point3D>();
         var contacts = ForEpisode(selected, records);
         journal?.Record(0, "replay.contacts", "episode_grouped", "Contact markers use unique contact numbers sharing the recorded episode identity, never incidental on-ground transitions.",
-            new Dictionary<string, double> { ["expected_contacts"] = selected.ContactCount, ["matched_contacts"] = contacts.Count });
+            new Dictionary<string, double> { ["expected_contacts"] = contacts.Max(record => record.KnownContactCount), ["matched_contacts"] = contacts.Count });
         foreach (var record in contacts)
         {
             var contactTrack = track;

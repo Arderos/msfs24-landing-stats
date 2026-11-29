@@ -32,6 +32,7 @@ internal static class PauseRepositionRegressionTests
 
     internal static byte[] RemovePauseTail(byte[] checkpoint)
     {
+        checkpoint = RolloutGroupingRegressionTests.RemoveRolloutTail(checkpoint);
         var expected = GroundRepositionRegressionTests.RestoreContactCheckpoint(checkpoint);
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, true)) expected.WritePauseCheckpoint(writer);

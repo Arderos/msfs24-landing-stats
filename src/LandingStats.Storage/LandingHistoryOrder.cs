@@ -10,22 +10,30 @@ namespace LandingStats.App.Storage;
 // contact time for chronology rather than treating an identity as a clock.
 internal static class LandingHistoryOrder
 {
-    internal static LandingRecord[] Sort(IEnumerable<LandingRecord> records) => records
-        .GroupBy(record => record.TimestampUtc)
-        .OrderByDescending(timestamp => timestamp.Key)
-        .SelectMany(timestamp => timestamp
-            .GroupBy(record => new
+    internal static LandingRecord[] Sort(IEnumerable<LandingRecord> records)
+    {
+        var episodes = records.GroupBy(record => new
+        {
+            ExplicitEpisode = !string.IsNullOrWhiteSpace(record.RecordingEpisodeId),
+            Identity = string.IsNullOrWhiteSpace(record.RecordingEpisodeId) ? record.Id : record.RecordingEpisodeId,
+            record.IsImported,
+        });
+        var sorted = new List<LandingRecord>();
+        foreach (var episode in episodes.OrderByDescending(group => group.Max(record => record.TimestampUtc))
+            .ThenByDescending(group => group.Max(ContactTime))
+            .ThenByDescending(group => group.Max(record => record.ContactNumber))
+            .ThenBy(group => group.OrderBy(record => record.Id, StringComparer.Ordinal).First().Id, StringComparer.Ordinal))
+        {
+            var count = episode.Max(record => record.ContactCount);
+            foreach (var record in episode.OrderByDescending(contact => contact.ContactNumber)
+                .ThenByDescending(ContactTime).ThenBy(contact => contact.Id, StringComparer.Ordinal))
             {
-                ExplicitEpisode = !string.IsNullOrWhiteSpace(record.RecordingEpisodeId),
-                Identity = string.IsNullOrWhiteSpace(record.RecordingEpisodeId) ? record.Id : record.RecordingEpisodeId,
-                record.IsImported,
-            })
-            .OrderByDescending(episode => episode.Max(ContactTime))
-            .ThenByDescending(episode => episode.Max(record => record.ContactNumber))
-            .ThenBy(episode => episode.OrderBy(record => record.Id, StringComparer.Ordinal).First().Id, StringComparer.Ordinal)
-            .SelectMany(episode => episode.OrderByDescending(record => record.ContactNumber)
-                .ThenByDescending(ContactTime).ThenBy(record => record.Id, StringComparer.Ordinal)))
-        .ToArray();
+                record.KnownContactCount = count;
+                sorted.Add(record);
+            }
+        }
+        return sorted.ToArray();
+    }
 
     private static double ContactTime(LandingRecord record) =>
         record.EstimatedContactTimeSeconds is double time && !double.IsNaN(time) && !double.IsInfinity(time)

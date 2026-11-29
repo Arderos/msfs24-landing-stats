@@ -151,6 +151,7 @@ public static partial class LandingShareArchive
             // The v7 container can carry older measurements. Their source
             // version determines quality semantics and must survive sharing.
             copy.Id = sourceId!; copy.RecordingEpisodeId = episode;
+            copy.ContactCount = original.KnownContactCount;
             copy.IsImported = false; copy.ImportedSourceId = null; copy.ImportedSourceEpisodeId = null; copy.ImportedPackageHash = null;
             copy.ShareData = null;
             normalized.Add(copy);

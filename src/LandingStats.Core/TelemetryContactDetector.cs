@@ -27,31 +27,25 @@ internal static class TelemetryContactDetector
 {
     public static IReadOnlyList<TelemetryContactCandidate> Find(
         IReadOnlyList<TelemetrySample> samples,
-        double episodeGapSeconds,
         TelemetryDecisionJournal? journal = null,
         TelemetryContactContinuity? continuity = null,
-        ISet<int>? groundMeasurementBoundaries = null)
+        ISet<int>? groundMeasurementBoundaries = null,
+        Func<TelemetrySample, int?>? recordedContactNumber = null)
     {
         var candidates = new List<TelemetryContactCandidate>();
         continuity ??= new TelemetryContactContinuity();
         var previousOnGround = samples.Count > 0 && samples[0].OnGround;
         var previousAirborneIndex = -1;
         var previousContactTime = double.NegativeInfinity;
-        long? previousFlightSegment = null;
+        var rollout = new LandingRolloutContinuity();
         var episodeNumber = 0;
         var contactNumber = 0;
 
         for (var index = 0; index < samples.Count; index++)
         {
             var current = samples[index];
-            if (current.SimulatorState != TelemetrySimulatorState.Legacy)
-            {
-                if (current.SimulatorState == TelemetrySimulatorState.Inactive ||
-                    (previousFlightSegment.HasValue && previousFlightSegment.Value != current.FlightSegment))
-                    previousContactTime = double.NegativeInfinity;
-                previousFlightSegment = current.FlightSegment;
-            }
             var isContact = continuity.Observe(current);
+            var continuesRollout = rollout.Observe(current, isContact, continuity.RolloutInterrupted);
             if (continuity.GroundMeasurementBlocked) groundMeasurementBoundaries?.Add(index);
             if (!current.MotionSimulation || (!current.OnGround && !continuity.HasAirborneWitness)) previousAirborneIndex = -1;
             else if (!current.OnGround && continuity.HasAirborneWitness)
@@ -67,15 +61,9 @@ internal static class TelemetryContactDetector
             if (isContact && previousAirborneIndex >= 0)
             {
                 var contactTime = TouchdownAnalysis.TimeOf(current);
-                if (contactTime - previousContactTime > episodeGapSeconds)
-                {
-                    episodeNumber++;
-                    contactNumber = 1;
-                }
-                else
-                {
-                    contactNumber++;
-                }
+                var recorded = recordedContactNumber?.Invoke(current);
+                contactNumber = recorded ?? (continuesRollout ? checked(contactNumber + 1) : 1);
+                if (episodeNumber == 0 || contactNumber == 1) episodeNumber++;
 
                 candidates.Add(new TelemetryContactCandidate(
                     index,
@@ -83,7 +71,7 @@ internal static class TelemetryContactDetector
                     episodeNumber,
                     contactNumber));
                 journal?.Record(contactTime, "contact", "air_to_ground",
-                    "Accepted an airborne-to-ground transition; contacts are grouped by time since the previous contact.",
+                    "Accepted an airborne-to-ground transition; ground roll and short airborne intervals retain the landing identity.",
                     new Dictionary<string, double>
                     {
                         ["episode_number"] = episodeNumber,
@@ -91,7 +79,7 @@ internal static class TelemetryContactDetector
                         ["sample_index"] = index,
                         ["previous_airborne_index"] = previousAirborneIndex,
                         ["seconds_since_previous_contact"] = contactTime - previousContactTime,
-                        ["episode_gap_seconds"] = episodeGapSeconds
+                        ["episode_gap_seconds"] = AnalysisNumericPolicy.EpisodeGapSeconds
                     });
                 previousContactTime = contactTime;
             }

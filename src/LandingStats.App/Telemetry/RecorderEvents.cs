@@ -48,11 +48,13 @@ internal sealed class LandingEpisodeEventArgs : EventArgs
         bool isDiagnosticOnly = false,
         Task<EpisodeFacilitySnapshot>? facilitiesTask = null,
         EpisodeFacilitySnapshot? initialFacilities = null,
-        Guid persistentId = default)
+        Guid persistentId = default,
+        IReadOnlyList<RecordedLandingContact>? recordedContacts = null)
     {
         EpisodeId = episodeId;
         if (persistentId == Guid.Empty) throw new ArgumentException("The input producer must assign a persistent episode identity.", nameof(persistentId));
         PersistentId = persistentId;
+        RecordedContacts = recordedContacts ?? Array.Empty<RecordedLandingContact>();
         Samples = samples;
         Simulator = simulator;
         AircraftTitle = aircraftTitle;
@@ -73,6 +75,7 @@ internal sealed class LandingEpisodeEventArgs : EventArgs
     // Assigned once by the runtime (or by a legacy in-memory producer) and
     // persisted with inputs before any repeatable side effects.
     public Guid PersistentId { get; }
+    public IReadOnlyList<RecordedLandingContact> RecordedContacts { get; }
 
     public IReadOnlyList<TelemetrySample> Samples { get; }
 

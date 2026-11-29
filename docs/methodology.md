@@ -80,8 +80,12 @@ observations for both contact eligibility and measurements.
 ## 3. Contact detection and bounces
 
 A contact candidate is an air-to-ground transition of `SIM ON GROUND` after at
-least one airborne sample. Contacts separated by no more than ten seconds belong
-to the same landing episode and are numbered independently.
+least one airborne sample. After an accepted contact, observed ground frames
+keep the landing open for grouping purposes. A further contact within ten seconds
+of the last supported ground frame continues that landing, even when the rollout
+spans several recording files. After a longer airborne interval or a break in
+flight continuity the next accepted contact starts a new landing. The recorder
+still delivers each capture after its usual 15-second post-contact window.
 
 Fresh source observations of any freeze axis, slew or active SDK replay interrupt
 contact eligibility. After that interruption, two distinct airborne observations

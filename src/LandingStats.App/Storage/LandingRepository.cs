@@ -84,6 +84,7 @@ public sealed class LandingRepository
         }
 
         // Airport resolution can happen after the immutable detail file was written.
+        record.KnownContactCount = summary.KnownContactCount;
         record.Airport = summary.Airport;
         record.Runway = summary.Runway;
         record.AirportDistanceNauticalMiles = summary.AirportDistanceNauticalMiles;
@@ -817,6 +818,7 @@ public sealed class LandingRepository
             Runway = source.Runway,
             ContactNumber = source.ContactNumber,
             ContactCount = source.ContactCount,
+            KnownContactCount = source.KnownContactCount,
             EstimatedContactTimeSeconds = source.EstimatedContactTimeSeconds,
             RecordingEpisodeId = source.RecordingEpisodeId,
             IsImported = source.IsImported,

@@ -34,7 +34,6 @@ public static class ReplayTelemetryDetector
     private const double MinimumAltitudeRateFps = 3.0;
     private const double MinimumVerticalRateErrorFps = 5.0;
     private const int MinimumEvidencePairCount = 8;
-    private const double EpisodeGapSeconds = 10.0;
 
     /// <summary>
     /// Returns true only for a strong, compound inconsistency: geographic position
@@ -56,7 +55,7 @@ public static class ReplayTelemetryDetector
         // move lifecycle barriers and mix evidence from unrelated flight segments.
         var ordered = sdkAware ? finite.ToArray() : finite.OrderBy(sample => sample.SimulationTimeSeconds).ToArray();
         var unique = TelemetryDeduplicator.Deduplicate(ordered);
-        var contactIndex = TelemetryContactDetector.Find(unique, EpisodeGapSeconds)
+        var contactIndex = TelemetryContactDetector.Find(unique)
             .Select(candidate => candidate.ContactIndex)
             .DefaultIfEmpty(-1)
             .First();

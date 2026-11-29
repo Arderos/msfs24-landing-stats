@@ -143,8 +143,8 @@ public sealed class LandingPresentation
     private static string FormatOptionalMetric(string key, double value) => IsFinite(value)
         ? LocalizationManager.Format(key, value) : LocalizationManager.Text("Model.NotAvailable");
 
-    public string ContactDisplay => Record.ContactCount > 1
-        ? LocalizationManager.Format("Model.ContactMultipleFormat", Record.ContactNumber, Record.ContactCount)
+    public string ContactDisplay => Record.KnownContactCount > 1
+        ? LocalizationManager.Format("Model.ContactMultipleFormat", Record.ContactNumber, Record.KnownContactCount)
         : LocalizationManager.Text("Model.ContactSingle");
 
     public string PitchInputSourceDisplay => Record.HasRawPitchInput

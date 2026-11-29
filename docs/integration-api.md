@@ -158,7 +158,12 @@ An episode contains `episodeId`, `revision`, `timestampUtc`, `metricsReady`,
 and `captureEpisodeCount`: a capture may contain multiple independent physical
 episodes, which are emitted separately. Contacts belonging to the same physical
 episode, including its bounces, are delivered together. Event revision 1 means durable analysis
-is ready; revision 2 means final metadata/report is ready. Readiness does not
+is ready and revision 2 means final metadata/report is ready for a single capture. A late
+rollout contact can extend that landing in another capture. Subsequent events advance the
+episode revision, carry all known contacts in ordinal order, and report each capture's stage
+in `captureRevisions` (1 for analysis, 2 for final metadata). `metadataReady` then describes
+the whole known landing. Each contact in that expanded result identifies its own `captureId`.
+Readiness does not
 guarantee an airport/runway was identified. Historical projections may have
 `revision: null` and `metadataReady: null` when those facts are not recorded.
 

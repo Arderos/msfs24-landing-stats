@@ -30,6 +30,7 @@ internal static class LandingEpisodeHistoryRegressionTests
     {
         IdentityAndChronology();
         SharedCaptureChronology();
+        CrossCaptureRollout();
         PartialDeletion();
         WindowDeletion();
     }
@@ -70,6 +71,42 @@ internal static class LandingEpisodeHistoryRegressionTests
         new GoogleDriveBackupService(new DeferredGoogleDriveApi(), repository, gate, state,
             () => Task.FromResult(new GoogleDriveLocalSettings(new GoogleDriveCloudSettings(), true)),
             (_, __) => Task.FromResult(true));
+
+    private static void CrossCaptureRollout()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "landing-rollout-history-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var repository = new LandingRepository(path);
+            var first = Record("landing", "rollout", 1); first.ContactCount = 1;
+            var second = Record("late-contact", "rollout", 2); second.ContactCount = 2;
+            second.TimestampUtc = first.TimestampUtc.AddSeconds(35);
+            var independent = Record("other", "other-landing", 1);
+            independent.TimestampUtc = first.TimestampUtc.AddSeconds(20);
+            repository.Save(first);
+            var originalFile = repository.Export(first.Id);
+            repository.Save(independent); repository.Save(second);
+            repository = new LandingRepository(path);
+            var history = repository.LoadAll().ToArray();
+            Check(history.Select(record => record.Id).SequenceEqual(new[] { second.Id, first.Id, independent.Id }),
+                "A rollout continuation remains adjacent to its original landing across distinct capture timestamps.");
+            foreach (var contact in history.Take(2))
+            {
+                var detail = repository.LoadDetail(contact)!;
+                Check(detail.KnownContactCount == 2 &&
+                    LandingReplayContacts.ForEpisode(detail, history).Select(record => record.ContactNumber).SequenceEqual(new[] { 1, 2 }),
+                    "Selecting either capture recovers both ordinals and the latest known total.");
+            }
+            Check(repository.LoadDetail(history[1])!.ContactCount == 1 && originalFile.SequenceEqual(repository.Export(first.Id)),
+                "A continuation cannot rewrite the first capture's stored measurement.");
+            var share = Path.Combine(path, "rollout.lslanding");
+            LandingShareArchive.Export(repository, first.Id, share);
+            var imported = LandingShareArchive.Import(new LandingRepository(Path.Combine(path, "import")), new[] { share });
+            Check(imported.Failures.Count == 0 && imported.Imported.Select(record => record.ContactNumber).SequenceEqual(new[] { 1, 2 }) &&
+                imported.Imported.All(record => record.ContactCount == 2), "The shared rollout must carry both contacts and their known total.");
+        }
+        finally { if (Directory.Exists(path)) Directory.Delete(path, true); }
+    }
 
     private static void SharedCaptureChronology()
     {

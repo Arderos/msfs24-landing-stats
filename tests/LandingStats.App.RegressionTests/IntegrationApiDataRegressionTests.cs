@@ -25,6 +25,7 @@ internal static class IntegrationApiDataRegressionTests
         WithFixture(ImportedHistoryRetainsItsOrigin);
         WithFixture(LargeControllerCatalogCanBeReadCompletely);
         WithFixture(DurableResultsBeforeHistoryAndRecovery);
+        WithFixture(LateRolloutUpdates);
         WithFixture(DeletionResetsAllClientsAndDoesNotResurrect);
         WithFixture(CorruptJournalRebuildsPendingAnalysis);
         WithFixture(RetentionAndCorruptionRequireResync);
@@ -140,6 +141,37 @@ internal static class IntegrationApiDataRegressionTests
         Require((string?)f.Call("episodes.get", new JObject { ["id"] = "physical:1" })["contacts"]?[0]?["site"]?["airport"] == "EGLL",
             "episode query did not return the latest metadata revision");
     }
+    private static void LateRolloutUpdates(Fixture f)
+    {
+        var time = DateTime.UtcNow;
+        var first = Record("first", time, "one-landing", 1, 1);
+        var late = Record("rollout", time.AddSeconds(30), "one-landing", 2, 2);
+        var firstCapture = Guid.NewGuid(); var lateCapture = Guid.NewGuid();
+        var firstResult = f.Store.ReadAnalysis(Commit(f, firstCapture, new[] { first }));
+        var lateResult = f.Store.ReadAnalysis(Commit(f, lateCapture, new[] { late }));
+        f.Data.Publish(firstCapture, firstResult, false);
+        f.Data.Publish(lateCapture, lateResult, false);
+        f.Data.Publish(firstCapture, firstResult, true);
+        f.Data.Publish(lateCapture, lateResult, true);
+        f.Data = f.CreateData();
+        f.Data.Publish(lateCapture, lateResult, false);
+        f.Data.Publish(firstCapture, firstResult, true);
+        var events = (JArray)f.Call("events.read")["events"]!;
+        Require(events.Select(item => (int)item["revision"]!).SequenceEqual(new[] { 1, 2, 3, 4 }) &&
+            events.Skip(1).All(item => ((JArray)item["payload"]!["contacts"]!).Count == 2) &&
+            (bool?)events[2]!["payload"]!["metadataReady"] == false && (bool?)events[3]!["payload"]!["metadataReady"] == true,
+            "A continuation updates the same landing with monotonic, idempotent revisions even when earlier metadata arrives late.");
+        var episode = f.Call("episodes.get", new JObject { ["id"] = "one-landing" });
+        Require(((JArray)episode["contacts"]!).Select(contact => (int)contact["contactNumber"]!).SequenceEqual(new[] { 1, 2 }) &&
+            ((JArray)episode["contacts"]!).All(contact => (int?)contact["contactCount"] == 2), "Episode lookup lost a rollout contact.");
+        foreach (var record in new[] { first, late })
+        {
+            var query = new JObject { ["id"] = record.Id };
+            Require((int?)f.Call("landings.get", query)["contactCount"] == 2 &&
+                (string?)f.Call("landings.series", query)["id"] == record.Id, "A pending rollout contact must resolve to its own durable capture.");
+        }
+    }
+
     private static void LargeControllerCatalogCanBeReadCompletely(Fixture f)
     {
         var worker = new WorkerIdentity(Guid.NewGuid(), Guid.NewGuid(), 1, ComponentRole.Controllers);

@@ -71,6 +71,15 @@ public sealed class LandingRecord : IExtensibleDataObject
     [DataMember(Order = 10)]
     public int ContactCount { get; set; } = 1;
 
+    // Later captures can add contacts to the same rollout. The original detail
+    // and its backup retain the total known when that capture finished.
+    private int _knownContactCount;
+    internal int KnownContactCount
+    {
+        get => Math.Max(ContactCount, _knownContactCount);
+        set => _knownContactCount = value;
+    }
+
     [DataMember(Order = 11)]
     public double InertialFpm { get; set; }
 

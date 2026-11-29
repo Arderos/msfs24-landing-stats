@@ -46,6 +46,8 @@ internal sealed class EpisodeInputMetadata
     [DataMember(Order = 13)] public FacilityPersistenceData Facilities { get; set; } = new FacilityPersistenceData();
     [DataMember(Order = 14)] public DecisionPersistenceData Decisions { get; set; } = new DecisionPersistenceData();
 
+    [DataMember(Order = 15, EmitDefaultValue = false)] public RecordedLandingContact[]? RecordedContacts { get; set; }
+
     public static EpisodeInputMetadata Capture(LandingEpisodeEventArgs episode, DateTime timestamp,
         IReadOnlyList<AirportFacility> known) => new EpisodeInputMetadata
     {
@@ -54,6 +56,7 @@ internal sealed class EpisodeInputMetadata
         AircraftModel = episode.AircraftModel, ControlSources = episode.ControlInputSources.ToArray(),
         DiagnosticOnly = episode.IsDiagnosticOnly, KnownAirports = known.ToArray(), EpisodeAirports = episode.AirportFacilities.ToArray(),
         Facilities = FacilityPersistenceData.Capture(episode.InitialFacilities),
+        RecordedContacts = episode.RecordedContacts.Count == 0 ? null : episode.RecordedContacts.ToArray(),
         Decisions = DecisionPersistenceData.Capture(episode.DecisionJournal?.Snapshot())
     };
     public LandingEpisodeEventArgs Restore(IReadOnlyList<TelemetrySample> samples, IReadOnlyList<TelemetrySample> approach)
@@ -62,10 +65,16 @@ internal sealed class EpisodeInputMetadata
             KnownAirports == null || EpisodeAirports == null || KnownAirports.Length > 65536 || EpisodeAirports.Length > 65536 ||
             Simulator == null || AircraftTitle == null || AircraftType == null || AircraftModel == null || Facilities == null || Decisions == null)
             throw new System.IO.InvalidDataException("Invalid episode metadata.");
+        if (RecordedContacts != null)
+        {
+            if (RecordedContacts.Length > samples.Count) throw new System.IO.InvalidDataException("Too many recorded contacts.");
+            foreach (var contact in RecordedContacts)
+                (contact ?? throw new System.IO.InvalidDataException("Missing recorded contact.")).Validate();
+        }
         var site = Facilities.Restore(LocalEpisodeId, approach);
         return new LandingEpisodeEventArgs(LocalEpisodeId, samples, Simulator, AircraftTitle, AircraftType, AircraftModel,
             EpisodeAirports, ControlSources, Decisions.Restore(), isDiagnosticOnly: DiagnosticOnly,
-            facilitiesTask: Task.FromResult(site), initialFacilities: site, persistentId: Id);
+            facilitiesTask: Task.FromResult(site), initialFacilities: site, persistentId: Id, recordedContacts: RecordedContacts);
     }
 }
 
