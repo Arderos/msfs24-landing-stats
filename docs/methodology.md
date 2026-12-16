@@ -86,6 +86,24 @@ of the last supported ground frame continues that landing, even when the rollout
 spans several recording files. After a longer airborne interval or a break in
 flight continuity the next accepted contact starts a new landing. The recorder
 still delivers each capture after its usual 15-second post-contact window.
+When that window ends in flight, the bounded pre-roll keeps the airborne tail
+of the same segment. A contact in the first frame of the next capture can use
+that history without counting a previous ground transition twice.
+
+After an explicit back-on-track recovery, the recorder requires a continuous
+325 ms interval of active motion in one ground state, airborne or grounded.
+A gap above 150 ms breaks that interval. A shorter initial settling transition
+is retained for diagnostics. Once established, this evidence remains valid
+through a sparse touchdown or a short subsequent bounce. Ordinary flight
+starts have no such requirement.
+
+The detector keeps physical contacts and their measurement boundaries in the
+recording. Statistics exclude a terminal sequence of recontacts only when at
+least ten seconds of continuous support precede liftoff, vertical velocity is
+positive throughout the intervening unloads and recontacts, and at least ten
+seconds of flight follow. Both altitude and height above ground must increase
+over liftoff and over the following flight. Missing motion, a gap above 150 ms
+or a descent during the contact sequence keeps those contacts eligible.
 
 Fresh source observations of any freeze axis, slew or active SDK replay interrupt
 contact eligibility. After that interruption, two distinct airborne observations
@@ -109,6 +127,9 @@ Pre-roll retains both endpoints of each paused source state without letting a lo
 pause evict the active history. Older archives which omitted pause rows use their
 raw/analysis clock offset and, when present, source observations inside the pause.
 The same rule applies in live recording, stored analysis and recorder recovery.
+Frozen deliveries with no ground-state change leave the pause open. The
+recorder logs the clock adjustment once when time advances. A zero-time
+ground-state transition still creates a physics boundary.
 
 Grounded position history also validates the departure that arms a contact, even
 when no freeze or slew observation is available. Given two distinct grounded
@@ -333,6 +354,16 @@ actual simulation time over the last 250 ms of the continuous airborne phase:
 - `GROUND ALTITUDE`, written `G`;
 - raw body-X angular velocity, written `q`;
 - pitch angle `theta` and bank angle `phi`.
+
+When the main wheel flag and compression first appear one physics frame
+before the global ground flag, the longitudinal model can use the earlier
+load transition. The previous frame must be unloaded, the same wheel must
+remain loaded through the global transition and pass the sustained-contact
+check, and no nose load may be present. Both intervals must advance by at
+most 150 ms within one physical segment. The fit ends at the unloaded frame.
+Only the closure model uses this earlier contact bracket. The reported
+touchdown, inertial estimate, latch and impact windows keep their original
+timing.
 
 At least five distinct pre-contact timestamps are required. Three points make a
 quadratic algebraically solvable, but three or four simulator frames provide no
@@ -1130,12 +1161,21 @@ travel, particularly for hull/water contacts. The cross marks the interpolated
 aircraft-reference projection at exact contact time, not individual wheel coordinates.
 The trail preserves the complete saved recording, independent of chart zoom.
 
-Runways are requested afresh from the installed MSFS scenery after each landing
-episode completes (one batch shared by all its contacts),
-not from a global third-party runway database. A complete facility response is
-required. Selection uses recorded ground track and touchdown position inside the
-runway footprint, not aircraft heading during a crab. Ambiguous associations,
-water strips and missing data leave the scene without a runway. The ground strip
+Each recording requests installed MSFS scenery on approach and again after
+capture. All contacts in that episode share the responses. The complete final
+candidate set takes precedence. If it is unavailable, the same measurement
+can use a complete approach set from this episode. The selector checks each
+contact against strip geometry with the existing 30 m end and 10 m lateral
+allowances. An approach projection can supply missing direction but cannot
+override an out-of-bounds position. If the allowances create an overlap, a
+single strip must contain the measured contact without allowances and the
+approach must independently select that same strip and direction from the
+full set. A genuinely ambiguous contact remains unresolved.
+
+The selector uses ground track through touchdown. A gap above 500 ms in the
+lead-in discards the disconnected prefix. A gap reaching or spanning contact
+invalidates the track. The retained interval still needs at least 200 ms and 5 m of motion at
+no more than 200 m/s. Water strips remain ineligible. The ground strip
 is a visualization of the recorded terrain-height profile, not scenery terrain.
 Facility altitude is a single reference height, not a runway elevation mesh.
 Where the recording passes over the runway footprint, pavement and its markings
@@ -1154,7 +1194,10 @@ Optional metadata failure keeps the base runway. Native displaced-threshold
 metadata is preserved, but does not position the schematic paint described below.
 Four optional PAPI-side queries and bounded ILS glide-slope queries collect
 guidance for each end. A missing, invalid or timed-out optional query never
-discards the base runway dimensions.
+discards the base runway dimensions. The simulator worker publishes the
+complete base batch before waiting for optional replies. A partial transfer
+cannot replace an accepted snapshot. Facility rejection details travel with
+the same lookup and episode as the request outcome.
 
 Scenery snapshots are not reused across landing episodes. A missed threshold
 request is retried with the next landing's fresh batch. Replies are associated
@@ -1166,6 +1209,8 @@ Runway markings are a **schematic reference**, not extracted airport textures or
 a claim about its certified approach category. Each direction chooses ILS first,
 then PAPI; without usable guidance the centreline and known runway designation
 remain, but no aiming-point, threshold-stripe or TDZ pattern is invented.
+If the inferred thresholds overlap, both ends are evaluated again using PAPI.
+If the conflict persists, only the basic pavement markings remain.
 The aiming rectangles begin at the nominal glide-path intersection. ILS uses the
 transmitter's along-runway station, GS altitude and actual GS angle, intersected
 with the horizontal plane at facility altitude. This is not an intersection with

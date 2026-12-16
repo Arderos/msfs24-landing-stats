@@ -335,12 +335,27 @@ internal sealed partial class LandingEpisodeCoordinator
             AppendEpisodeSample(sample);
         }
 
-        if (_requireReplayHandoffHistory && (isContact || rejectedContact))
+        if ((_requireReplayHandoffHistory || _awaitingRecoveryFlight) && (isContact || rejectedContact))
         {
+            var replay = _requireReplayHandoffHistory;
             _requireReplayHandoffHistory = false;
             var history = TelemetryDeduplicator.Deduplicate(TelemetryAnalysisFrames.Prepare(
                 (IReadOnlyList<TelemetrySample>?)_episodeSamples ?? Array.Empty<TelemetrySample>()));
-            if (!isContact || !TouchdownAnalysis.HasPreContactHistory(history, history.Count - 1))
+            if (_awaitingRecoveryFlight && !TouchdownAnalysis.HasSettledAfterRecovery(history))
+            {
+                // Spawn settling can repeat. Never impose the replay fit
+                // requirements on a later approach or an ordinary bounce.
+                _episodeDecisionJournal?.Record(sampleTime, "analysis", "recovery_settling",
+                    "No established motion since aircraft recovery. Retain the transition for diagnostics.");
+                CompleteEpisodeWithReason("recovery_handoff_rejected", false);
+                _contactContinuity.Reset();
+                _rollout.Reset();
+                _previousOnGround = sample.OnGround;
+                SetStatus(RecorderState.Connected, "Recorder.ConnectedGate");
+                return;
+            }
+            _awaitingRecoveryFlight = false;
+            if (replay && (!isContact || !TouchdownAnalysis.HasPreContactHistory(history, history.Count - 1)))
             {
                 _episodeDecisionJournal?.Record(sampleTime, "analysis", "insufficient_live_history",
                     "First ground transition after replay lacks a released airborne interval or 325 ms of continuous airborne history with five finite fit samples spanning 150 ms before the final 75 ms; discard this approach including bounces.",
@@ -529,7 +544,9 @@ internal sealed partial class LandingEpisodeCoordinator
         _episodeSamples.Add(sample);
     }
 
-    internal void CompleteEpisode(bool refreshAirportFacilities = true)
+    internal void CompleteEpisode(bool refreshAirportFacilities = true) => FinishCapture(refreshAirportFacilities, false);
+
+    private void FinishCapture(bool refreshAirportFacilities, bool retainAirborneTail)
     {
         var samples = _episodeSamples;
         var episodeId = _activeEpisodeId;
@@ -542,7 +559,8 @@ internal sealed partial class LandingEpisodeCoordinator
         _activePersistentId = Guid.Empty;
         _lastContactTime = null;
         _armed = true;
-        _preRoll.Clear();
+        if (retainAirborneTail && _contactContinuity.HasAirborneWitness) _preRoll.RetainAirborneTail();
+        else _preRoll.Clear();
         if (samples != null) PublishCaptureStatus();
         if (samples == null || samples.Count == 0)
         {
@@ -609,7 +627,7 @@ internal sealed partial class LandingEpisodeCoordinator
         _episodeDecisionJournal?.Record(_episodeSamples != null && _episodeSamples.Count > 0
             ? TimeOf(_episodeSamples[_episodeSamples.Count - 1]) : _lastSimulationTime, "recorder", reason,
             "This condition ended the capture; existing samples are passed to landing analysis.");
-        CompleteEpisode(refreshAirportFacilities);
+        FinishCapture(refreshAirportFacilities, reason == "post_contact_capture_complete" || reason == "episode_sample_limit");
     }
 
     private void AddToPreRoll(TelemetrySample sample)

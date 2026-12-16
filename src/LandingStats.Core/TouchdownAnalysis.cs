@@ -118,7 +118,8 @@ public static partial class TouchdownAnalysis
                         samples,
                         candidate.ContactIndex,
                         candidate.PreviousAirborneIndex,
-                        configuredTopology))
+                        configuredTopology) &&
+                    !TelemetryTopologyInference.HasEarlyMainLoad(samples, candidate.ContactIndex, candidate.PreviousAirborneIndex, configuredTopology))
                 {
                     continue;
                 }
@@ -222,9 +223,12 @@ public static partial class TouchdownAnalysis
                 ["source"] = (int)geometrySource
             });
 
-        var results = new List<TouchdownResult>(candidates.Count);
+        // Preserve all physical contacts for replay, geometry and measurement
+        // boundaries. Only a proven departure tail is excluded from statistics.
+        var landingCount = TelemetryContactDetector.LandingContactCount(samples, candidates, journal);
+        var results = new List<TouchdownResult>(landingCount);
         TelemetryContactPointReconstruction? pointModel = null;
-        for (var index = 0; index < candidates.Count; index++)
+        for (var index = 0; index < landingCount; index++)
         {
             var candidate = candidates[index];
             var exclusiveEndTime = double.PositiveInfinity;
@@ -437,14 +441,28 @@ public static partial class TouchdownAnalysis
             reconstructionDecision = "unsupported_gear_topology";
         else if (gearTopology.NoseContactPointIndices.Any(point => TelemetryGeometryCalibration.HasContactEvidence(samples[contactIndex], point)))
             reconstructionDecision = "nose_contact_present";
-        else if (!TelemetryGeometryCalibration.IsSustainedMainContact(samples, contactIndex, previousAirborneIndex, gearTopology))
-            reconstructionDecision = "main_contact_not_sustained";
-        else if (!IsFinite(contactArmFeet))
-            reconstructionDecision = "longitudinal_arm_unavailable";
         else
-            reconstructed = TouchdownClosureReconstruction.TryEstimate(
-                samples, previousAirborneIndex, estimatedContactTime, contactArmFeet,
-                out reconstruction, out reconstructionDecision);
+        {
+            var fitEnd = previousAirborneIndex;
+            var fitContactTime = estimatedContactTime;
+            var sustained = TelemetryGeometryCalibration.IsSustainedMainContact(samples, contactIndex, previousAirborneIndex, gearTopology);
+            if (!sustained && TelemetryTopologyInference.HasEarlyMainLoad(samples, contactIndex, previousAirborneIndex, gearTopology))
+            {
+                // Wheel load constrains closure only. The recorded transition
+                // still owns the inertial estimate, latch and impact windows.
+                sustained = true;
+                fitEnd--;
+                fitContactTime = EstimateContactTime(samples, previousAirborneIndex, fitEnd, out _, out _, out _);
+                contactArmFeet = SelectContactArm(samples[fitEnd], lastAirborne, configuredMainPoints, longitudinalArmFeet);
+                journal?.Record(contactTime, "reconstruction", "early_main_load",
+                    "Sustained wheel load precedes the global ground flag. End the fit at the last unloaded frame.",
+                    new Dictionary<string, double> { ["fit_end_seconds"] = TimeOf(samples[fitEnd]), ["load_time_seconds"] = fitContactTime });
+            }
+            if (!sustained) reconstructionDecision = "main_contact_not_sustained";
+            else if (!IsFinite(contactArmFeet)) reconstructionDecision = "longitudinal_arm_unavailable";
+            else reconstructed = TouchdownClosureReconstruction.TryEstimate(
+                samples, fitEnd, fitContactTime, contactArmFeet, out reconstruction, out reconstructionDecision);
+        }
 
         var impact = TouchdownImpactAnalysis.Analyze(samples, contactIndex);
         if (journal != null)
@@ -623,6 +641,35 @@ public static partial class TouchdownAnalysis
             : estimates[middle];
     }
 
+    /// <summary>Recovery ends after one continuous active interval on the ground or in flight.
+    /// A valid interval anywhere after the state replacement suffices, even at low frame rates.</summary>
+    public static bool HasSettledAfterRecovery(IReadOnlyList<TelemetrySample> samples)
+    {
+        var start = double.NaN;
+        var previous = double.NaN;
+        var grounded = false;
+        long segment = 0;
+        foreach (var sample in samples)
+        {
+            var time = TimeOf(sample);
+            if (!sample.MotionSimulation || !IsFinite(time) || TelemetryContactPhysics.IsBlocked(sample))
+            {
+                start = double.NaN;
+                continue;
+            }
+            if (!IsFinite(start) || sample.OnGround != grounded || sample.FlightSegment != segment ||
+                time < previous || time - previous > AnalysisNumericPolicy.MaximumMotionGapSeconds)
+            {
+                start = time;
+                grounded = sample.OnGround;
+                segment = sample.FlightSegment;
+            }
+            if (time - start >= AnalysisNumericPolicy.HandoffHistorySeconds - FitTimeToleranceSeconds) return true;
+            previous = time;
+        }
+        return false;
+    }
+
     /// <summary>Checks the first live contact after replay handoff, using prepared active-time frames.</summary>
     public static bool HasPreContactHistory(IReadOnlyList<TelemetrySample> samples, int contactIndex)
     {
@@ -639,18 +686,18 @@ public static partial class TouchdownAnalysis
             var sample = samples[i];
             var time = TimeOf(sample);
             if (!sample.MotionSimulation || sample.OnGround || sample.FlightSegment != contact.FlightSegment ||
-                !IsFinite(time) || time >= nextTime || nextTime - time > .15 ||
+                !IsFinite(time) || time >= nextTime || nextTime - time > AnalysisNumericPolicy.MaximumMotionGapSeconds ||
                 !IsFinite(sample.VelocityWorldYFps) || !IsFinite(sample.PlaneAltitudeFeet) ||
                 !IsFinite(sample.GroundAltitudeFeet) || !IsFinite(sample.PitchDegrees) || !IsFinite(sample.BankDegrees)) break;
             firstTime = time; nextTime = time;
-            if (time <= contactTime - .075 && time >= contactTime - .325 - 1e-9)
+            if (time <= contactTime - .075 && time >= contactTime - AnalysisNumericPolicy.HandoffHistorySeconds - FitTimeToleranceSeconds)
             {
                 if (count == 0) fitLast = time;
                 fitFirst = time; count++;
             }
-            if (contactTime - time >= .325 - 1e-9) break;
+            if (contactTime - time >= AnalysisNumericPolicy.HandoffHistorySeconds - FitTimeToleranceSeconds) break;
         }
-        return IsFinite(firstTime) && contactTime - firstTime >= .325 - 1e-9 && count >= 5 && fitLast - fitFirst >= MinimumAirborneFitSeconds - 1e-9;
+        return IsFinite(firstTime) && contactTime - firstTime >= AnalysisNumericPolicy.HandoffHistorySeconds - FitTimeToleranceSeconds && count >= 5 && fitLast - fitFirst >= MinimumAirborneFitSeconds - 1e-9;
     }
 
     private static double EstimateInertialVerticalFpm(

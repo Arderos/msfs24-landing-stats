@@ -14,6 +14,7 @@ internal static class RunwayMarkingRegressionTests
     public static void RunAll()
     {
         GuidancePlacement();
+        ConflictingGuidanceKeepsPaint();
         RegionalPatterns();
         Designations();
         foreach (var width in new[] { 6d, 7, 12, 18, 23, 30, 44.99, 45, 49.84298, 60.41475, 120 })
@@ -192,6 +193,22 @@ internal static class RunwayMarkingRegressionTests
         Require(RunwayMarkingLayout.Build(us).Shapes.Count(p => p.Kind == "Threshold") == 10, "nonstandard FAA width uses fixed stripe/gap and edge clearance");
         us.WidthMeters = 22.86;
         Require(RunwayMarkingLayout.Build(us).Shapes.Count(p => p.Kind == "Threshold") == 6, "75 ft FAA width has explicit six-stripe exception");
+    }
+
+    private static void ConflictingGuidanceKeepsPaint()
+    {
+        var runway = GuidedRunway(45, 3000);
+        var expected = RunwayMarkingLayout.Build(runway);
+        runway.PrimaryIlsGlideSlope = GlideSlope(runway, 2400, 0, 3, false);
+        runway.SecondaryIlsGlideSlope = GlideSlope(runway, 2400, 0, 3, true);
+        var fallback = RunwayMarkingLayout.Build(runway);
+        Require(expected.Shapes.Count > 0 && fallback.Shapes.Count == expected.Shapes.Count &&
+            fallback.Shapes.Zip(expected.Shapes, (a, b) => a.Kind == b.Kind && a.Points.SequenceEqual(b.Points)).All(x => x),
+            "Contradictory ILS thresholds must use the consistent PAPI pair.");
+        runway.PrimaryPapi!.StationFromEndMeters = 2400;
+        var basic = RunwayMarkingLayout.Build(runway);
+        Require(basic.Shapes.Any(p => p.Kind == "Centerline") && basic.Shapes.Any(p => p.Text != null) &&
+            basic.Shapes.All(p => p.Kind == "Centerline" || p.Text != null), "Conflicting fallback erased basic paint.");
     }
 
     private static RunwayFacility GuidedRunway(double width, double length)

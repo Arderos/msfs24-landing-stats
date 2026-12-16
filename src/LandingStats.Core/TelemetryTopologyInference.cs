@@ -90,11 +90,38 @@ internal static class TelemetryTopologyInference
         return true;
     }
 
+    // The global ground flag and wheel channels may update on adjacent
+    // physics frames. Only move the fit boundary for a new, corroborated
+    // load that persists through the global transition on the same wheel.
+    internal static bool HasEarlyMainLoad(IReadOnlyList<TelemetrySample> samples, int contactIndex,
+        int previousAirborneIndex, TelemetryGearTopology topology)
+    {
+        if (previousAirborneIndex < 1 || previousAirborneIndex != contactIndex - 1) return false;
+        var before = samples[previousAirborneIndex - 1];
+        var load = samples[previousAirborneIndex];
+        var ground = samples[contactIndex];
+        if (before.OnGround || load.OnGround || !ground.OnGround || !before.MotionSimulation ||
+            !load.MotionSimulation || !ground.MotionSimulation || before.FlightSegment != load.FlightSegment ||
+            load.FlightSegment != ground.FlightSegment || !Adjacent(before, load) || !Adjacent(load, ground) ||
+            topology.NoseContactPointIndices.Any(p => HasContactEvidence(before, p) || HasContactEvidence(load, p) ||
+                HasContactEvidence(ground, p)) || topology.MainContactPointIndices.Any(p => HasContactEvidence(before, p)))
+            return false;
+
+        return IsSustainedMainContact(samples, previousAirborneIndex, previousAirborneIndex - 1, topology, ground);
+
+        static bool Adjacent(TelemetrySample first, TelemetrySample second)
+        {
+            var elapsed = TouchdownAnalysis.TimeOf(second) - TouchdownAnalysis.TimeOf(first);
+            return elapsed > TelemetryDeduplicator.TimeToleranceSeconds && elapsed <= MaximumFrameGapSeconds;
+        }
+    }
+
     internal static bool IsSustainedMainContact(
         IReadOnlyList<TelemetrySample> samples,
         int contactIndex,
         int previousAirborneIndex,
-        TelemetryGearTopology topology)
+        TelemetryGearTopology topology,
+        TelemetrySample? confirmLoad = null)
     {
         if (contactIndex < 0 || contactIndex >= samples.Count ||
             previousAirborneIndex < 0 || previousAirborneIndex >= contactIndex)
@@ -112,6 +139,10 @@ internal static class TelemetryTopologyInference
 
         foreach (var point in topology.MainContactPointIndices)
         {
+            if (confirmLoad != null && (!GeometryContactEvidence.HasOnGroundEvidence(samples[contactIndex], point) ||
+                !GeometryContactEvidence.HasCompressionEvidence(samples[contactIndex], point) ||
+                !GeometryContactEvidence.HasOnGroundEvidence(confirmLoad, point) ||
+                !GeometryContactEvidence.HasCompressionEvidence(confirmLoad, point))) continue;
             if (!HasContactTransition(samples[previousAirborneIndex], samples[contactIndex], point) ||
                 !HasContactEvidence(samples[contactIndex], point))
             {

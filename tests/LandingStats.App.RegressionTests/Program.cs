@@ -400,6 +400,7 @@ internal static class Program
         Run("closure reconstruction accepts irregular A340 wheel timing", ClosureReconstructionAcceptsIrregularA340WheelTiming);
         Run("closure reconstruction accepts four mains and one nose point", ClosureReconstructionAcceptsFivePointTopology);
         Run("configured gear topology ignores unrelated contact helpers", ConfiguredGearTopologyIgnoresHelpers);
+        Run("early sustained main wheel load limits the closure fit without moving touchdown", EarlyMainLoad);
         Run("closure reconstruction keeps sustained main-gear bounces", ClosureReconstructionKeepsMainGearBounces);
         Run("closure reconstruction rejects mixed main-nose contact", ClosureReconstructionRejectsMixedMainNoseContact);
         Run("closure reconstruction rejects nose-first contact without changing raw metrics", ClosureReconstructionRejectsNoseFirstContact);
@@ -3501,6 +3502,40 @@ internal static class Program
         Equal(true, result.ClosureReconstructionAvailable, "five-point reconstruction availability");
         Near(15.0, result.ClosureReconstructionUncertaintyFpm, 1e-12, "five-point uncertainty");
         Near(280.0, result.LatchedNormalFpm, 1e-8, "five-point raw latch fallback");
+    }
+
+    private static void EarlyMainLoad()
+    {
+        var options = new TouchdownAnalysisOptions
+        {
+            LongitudinalMainGearArmFeet = -8,
+            LongitudinalMainGearArmSource = TouchdownGeometrySource.FlightModelConfig,
+            RecoverLongitudinalMainGearArmFromTelemetry = false,
+            MainGearContactPoints = new[] { new TouchdownMainGearContactPoint(1, -7), new TouchdownMainGearContactPoint(2, -9) },
+            NoseGearContactPointIndices = new[] { 0 }
+        };
+        foreach (var point in new[] { 1, 2 })
+        {
+            var samples = ReconstructionSamples(.010, 280, point, 3 - point, secondMainDelaySeconds: .2);
+            var expected = TouchdownAnalysis.Analyze(samples, options).Single();
+            var index = samples.FindIndex(s => s.OnGround);
+            var load = samples[index];
+            load.OnGround = false;
+            load.VelocityWorldYFps = 20; // Already loaded. Must not enter the airborne fit.
+            var result = TouchdownAnalysis.Analyze(samples, options).Single();
+            Equal(true, result.ClosureReconstructionAvailable, "corroborated early wheel load");
+            Near(expected.ReconstructedClosureFpm, result.ReconstructedClosureFpm, 1e-8, "pre-load fit and arm");
+            Equal(samples[index + 1].Sequence, result.Sequence, "global contact sequence");
+            load.ContactPointOnGround[0] = true;
+            Equal(false, TouchdownAnalysis.Analyze(samples, options).Single().ClosureReconstructionAvailable, "nose load");
+            load.ContactPointOnGround[0] = false;
+            samples[index - 1].ContactPointOnGround[point] = true;
+            Equal(false, TouchdownAnalysis.Analyze(samples, options).Single().ClosureReconstructionAvailable, "pre-existing load");
+            samples[index - 1].ContactPointOnGround[point] = false;
+            samples[index + 1].SimulationTimeSeconds = load.SimulationTimeSeconds;
+            Equal(false, TelemetryTopologyInference.HasEarlyMainLoad(samples, index + 1, index,
+                new TelemetryGearTopology(new[] { 1, 2 }, new[] { 0 }, false)), "zero-time load");
+        }
     }
 
     private static void ConfiguredGearTopologyIgnoresHelpers()

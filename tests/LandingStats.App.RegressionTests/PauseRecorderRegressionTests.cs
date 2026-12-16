@@ -15,6 +15,7 @@ internal static class PauseRecorderRegressionTests
     public static void RunAll()
     {
         PausesPreserveApproachContactAndRollout();
+        PendingResumeDoesNotFloodJournal();
         ActivePauseWithMotionFlagDoesNotAddMeasurements();
         PauseBetweenBouncesPreservesTheEpisode();
         EscapeThenMainMenuSavesTheAvailableLanding();
@@ -28,6 +29,23 @@ internal static class PauseRecorderRegressionTests
         FrozenClockAtTheNextFrameDoesNotHideMissingActiveFrames();
         AdvancingClockPauseDoesNotHideMissingActiveFrames();
         LegacyFramesStillRejectLoadingContacts();
+    }
+
+    private static void PendingResumeDoesNotFloodJournal()
+    {
+        using var test = new RecorderFixture();
+        test.Feed(-.2, -.2);
+        test.Pause(8);
+        test.Feed(-.2, -.2, false);
+        test.Pause(0);
+        for (var i = 0; i < 1600; i++) test.Feed(-.2, -.2);
+        test.Feed(-.1, -.1);
+        test.Feed(0, 0);
+        test.Complete();
+        var snapshot = test.Captures.Single().DecisionJournal!.Snapshot();
+        Assert(snapshot.Entries.Count(e => e.Code == "resume_clock") == 1 &&
+            snapshot.Entries.Any(e => e.Code == "contact_flag_transition") && snapshot.DroppedEntryCount == 0,
+            "Frozen resume duplicates filled the decision journal.");
     }
 
     private static void PausesPreserveApproachContactAndRollout()

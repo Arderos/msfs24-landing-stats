@@ -6,8 +6,16 @@ All notable changes to MSFS Landing Stats are documented in this file.
 
 ### Fixed
 
+- A touchdown immediately after a recording ended could disappear from landing history.
 - Brief wheel unloadings late in the rollout could count as a second landing.
-- Runway identification could fail when airborne and grounded frames shared a simulator timestamp.
+- Aircraft recovery after a crash and brief wheel contacts during takeoff could count as landings.
+- Surface-relative closure could be missing when the main gear loaded just before the simulator reported ground contact.
+- An approach runway could be assigned to a touchdown outside the strip.
+- Runway identification could fail when airborne and grounded frames shared a timestamp or a tracking gap preceded an otherwise continuous touchdown.
+- An interrupted scenery lookup or the start of another recording could leave a landing without its runway despite available geometry.
+- Conflicting approach guidance could remove all runway markings from 3D replay.
+- Repeated frozen frames after a pause could crowd analysis decisions out of the recording log.
+- A late scenery request error could appear in the next landing's diagnostics.
 - Dashboard reindexing repeatedly read large cached reports and paused while work remained queued. Valid summaries and flight analytics are now reused independently when only one component needs updating.
 - Background archive indexing left spare CPU capacity unused during rebuilds. It now uses idle CPU with lower scheduling priority than telemetry ingestion.
 - Dashboard indexing could restart repeatedly after exhausting its memory allocation. Intermediate archive data is released earlier, and the dashboard has more memory available for active calculations.

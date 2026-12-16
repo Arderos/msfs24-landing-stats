@@ -161,7 +161,7 @@ internal sealed class SimulatorWorkerRole : IWorkerRole
         public TelemetryDecisionSnapshot TakeDiagnostics()
         { var result = DecisionJournal.Snapshot(); DecisionJournal = new TelemetryDecisionJournal(); return result; }
     }
-    private sealed class SceneryObserver : ISceneryQueryObserver
+    private sealed class SceneryObserver : ISceneryQueryObserver, ISceneryProgressObserver
     {
         private readonly CaptureContext _capture;
         private readonly WorkerExecutionContext _context;
@@ -173,7 +173,7 @@ internal sealed class SimulatorWorkerRole : IWorkerRole
         private long _flightBoundaryQpc;
         private long _lastSnapshotQpc;
         private TelemetryDecisionJournal _diagnostics = new TelemetryDecisionJournal();
-        private bool _complete, _publishedComplete;
+        private bool _complete, _publishedComplete, _basePending;
         public SceneryObserver(CaptureContext capture, WorkerExecutionContext context) { _capture = capture; _context = context; }
         public ISimulatorSource Source { get; set; } = null!;
         public long Connection { get; set; }
@@ -182,8 +182,15 @@ internal sealed class SimulatorWorkerRole : IWorkerRole
         public TelemetryDecisionJournal DecisionJournal => _diagnostics;
         public double DecisionTime => _capture.LastSimulationTime;
         public void FinishRunwayLookupStage(IReadOnlyList<RunwayFacility> facilities) { _complete = true; }
+        public void BaseRunwaysReady()
+        {
+            // Publish before a subsequent flight frame can supersede this
+            // lookup. Optional guidance can still enrich the final snapshot.
+            _basePending = true;
+            Pump();
+        }
         public void ResetConnection() => Retire();
-        public void Retire() { FlushDiagnostics(); _request = null; _transfer = null; _hash = null; _complete = _publishedComplete = false; _publishedRevision = -1; }
+        public void Retire() { FlushDiagnostics(); _request = null; _transfer = null; _hash = null; _basePending = _complete = _publishedComplete = false; _publishedRevision = -1; }
         public void FlushDiagnostics()
         {
             var snapshot = _diagnostics.Snapshot(); _diagnostics = new TelemetryDecisionJournal();
@@ -228,22 +235,30 @@ internal sealed class SimulatorWorkerRole : IWorkerRole
             if (_request == null) return;
             FlushDiagnostics();
             var now = Stopwatch.GetTimestamp();
-            if (_transfer == null && (_publishedRevision != Source.SceneryRevision || _publishedComplete != _complete) &&
-                (_publishedRevision < 0 || _complete != _publishedComplete || now - _lastSnapshotQpc >= Stopwatch.Frequency / 2))
+            // Never interleave transfers. Drain an earlier revision first,
+            // then send a waiting base batch in the same owner iteration.
+            if (_transfer != null) Drain(_request);
+            if (_transfer == null && (_basePending || _publishedRevision != Source.SceneryRevision || _publishedComplete != _complete) &&
+                (_basePending || _publishedRevision < 0 || _complete != _publishedComplete || now - _lastSnapshotQpc >= Stopwatch.Frequency / 2))
             {
+                _basePending = false;
                 _lastSnapshotQpc = now;
                 using var memory = new MemoryStream(); using (var writer = new BinaryWriter(memory, System.Text.Encoding.UTF8, true))
                     RuntimeCheckpointCodec.WriteJson(writer, SceneryCheckpointData.Capture(Source.SceneryQuery.Snapshot));
                 _transfer = memory.ToArray(); using var sha = SHA256.Create(); _hash = sha.ComputeHash(_transfer);
                 _transferId = Guid.NewGuid(); _offset = 0; _publishedRevision = Source.SceneryRevision; _publishedComplete = _complete;
+                Drain(_request);
             }
+        }
+        private void Drain(SceneryCommandMessage request)
+        {
             // Reserve room for flight frames and control results. A large airport
             // list cannot fill the unacknowledged buffer in one owner iteration.
             while (_transfer != null && _context.Transport.PendingCount < 24)
             {
                 var part = new byte[Math.Min(SceneryChunkMessage.ChunkBytes, _transfer.Length - _offset)]; Array.Copy(_transfer, _offset, part, 0, part.Length);
                 if (!_context.Transport.TryPublish(new SceneryChunkMessage(_transferId, _offset / SceneryChunkMessage.ChunkBytes, _transfer.Length, _publishedComplete, _hash!, part),
-                    Connection, Stopwatch.GetTimestamp(), episodeId: _request.Episode, lookupId: _request.Lookup, stage: _request.Stage))
+                    Connection, Stopwatch.GetTimestamp(), episodeId: request.Episode, lookupId: request.Lookup, stage: request.Stage))
                     throw new IOException("Scenery output capacity was exhausted.");
                 _offset += part.Length;
                 if (_offset == _transfer.Length) { _transfer = null; _hash = null; }

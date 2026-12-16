@@ -290,8 +290,15 @@ internal sealed partial class SimConnectSource : ISimulatorSource, IAircraftConf
     private void OnRecvException(SimConnect sender, SIMCONNECT_RECV_EXCEPTION data)
     {
         if (!ReferenceEquals(sender, _simConnect)) return;
-        _simConnectOperations.RecordRejection(_capture.DecisionJournal,
-            _capture.LastSimulationTime, data.dwException, data.dwSendID, data.dwIndex);
+        if (_simConnectOperations.IsRetiredFacilityPacket(data.dwSendID)) return;
+        // The detail and the facility outcome must travel in the same
+        // episode/lookup envelope, even after the recorder closed its file.
+        var facilityPacket = _runwayPackets.ContainsKey(data.dwSendID) ||
+            (_airportFacilityRequestPending && data.dwSendID == _airportFacilityRequestPacket);
+        var journal = facilityPacket ? _scenery.DecisionJournal : _capture.DecisionJournal;
+        if (journal != null)
+            _simConnectOperations.RecordRejection(journal, facilityPacket ? _scenery.DecisionTime : _capture.LastSimulationTime,
+                data.dwException, data.dwSendID, data.dwIndex);
         if (HandleSourceObservationException(data.dwSendID, data.dwException)) return;
         if (ReferenceEquals(sender, _simConnect) && _airportFacilityRequestPending && data.dwSendID == _airportFacilityRequestPacket)
         {
@@ -399,7 +406,7 @@ internal sealed partial class SimConnectSource : ISimulatorSource, IAircraftConf
 
             _pendingAirportFacilities = null;
             _airportFacilityRequestPending = false;
-            _airportFacilityRequestPacket = null;
+            RetireAirportRequestPacket();
             var episodeLookup = _runwayAwaitingAirportFacilities;
             CaptureFreshEpisodeAirports();
             _runwayAwaitingAirportFacilities = false;
@@ -866,7 +873,7 @@ internal sealed partial class SimConnectSource : ISimulatorSource, IAircraftConf
         _airportFacilityRequestPending = true;
         _pendingAirportFacilities = null;
         _airportFacilityRequestId = _nextAirportFacilityRequestId++;
-        _airportFacilityRequestPacket = null;
+        RetireAirportRequestPacket();
         _airportFacilityRequestDeadline = _hostClock.Elapsed.TotalSeconds + 10;
         try
         {

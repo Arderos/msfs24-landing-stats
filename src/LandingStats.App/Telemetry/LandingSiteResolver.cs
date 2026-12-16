@@ -26,7 +26,9 @@ internal static class LandingSiteResolver
                 ["preliminary_candidates_complete"] = snapshot.PreliminaryRunwayCandidatesComplete ? 1 : 0,
                 ["final_candidates_complete"] = snapshot.FinalRunwayCandidatesComplete ? 1 : 0 });
 
-        var finalRunway = snapshot.FinalRunwayCandidatesComplete ? RunwayResolver.Select(record, snapshot.FinalRunways, journal) : null;
+        var ambiguous = false;
+        var finalRunway = snapshot.FinalRunwayCandidatesComplete
+            ? RunwayResolver.Select(record, snapshot.FinalRunways, journal, out ambiguous) : null;
         if (!snapshot.FinalRunwayCandidatesComplete)
             journal?.Record(0, "landing_site", "final_candidates_incomplete",
                 "Complete airport replies are retained, but missing neighboring runway replies cannot prove a unique final runway.");
@@ -43,43 +45,50 @@ internal static class LandingSiteResolver
         // when the recorded track also contradicts that runway's geometry.
         if (record.RunwayGeometry != null)
         {
-            if (finalAirport != null && !SameAirport(finalAirport.Ident, record.RunwayGeometry.AirportIdent) &&
-                RunwayResolver.Select(record, new[] { record.RunwayGeometry }) == null)
+            if (RunwayResolver.OutsideStrip(record, record.RunwayGeometry) ||
+                (finalAirport != null && !SameAirport(finalAirport.Ident, record.RunwayGeometry.AirportIdent) &&
+                 RunwayResolver.Select(record, new[] { record.RunwayGeometry }) == null))
             {
                 record.RunwayGeometry = null;
                 record.Runway = "—";
-                AssignAirport(record, finalAirport, finalDistance);
-                journal?.Record(0, "landing_site", "existing_runway_conflicts_with_actual_airport", record.Airport);
+                journal?.Record(0, "landing_site", "existing_runway_conflicts_with_contact", record.Airport);
             }
             else
             {
                 record.Airport = record.RunwayGeometry.AirportIdent;
                 journal?.Record(0, "landing_site", "existing_runway_preserved", record.Airport + " / " + record.Runway);
-            }
-            return Changed();
-        }
-
-        var preliminaryName = "—";
-        var preliminary = snapshot.PreliminaryRunwayCandidatesComplete
-            ? SelectApproach(snapshot.ApproachSamples, snapshot.PreliminaryRunways, out preliminaryName, journal) : null;
-        if (!snapshot.PreliminaryRunwayCandidatesComplete)
-            journal?.Record(0, "landing_site", "approach_candidates_incomplete",
-                "The approach runway candidate set was incomplete; airport identity remains usable independently.");
-        if (preliminary != null)
-        {
-            // Nearby helipads/ARPs are not stronger evidence than a strip that
-            // actually contains the contact. Conversely, never attach an old
-            // intended strip to a contact established at a different airport.
-            var contradiction = finalAirport != null && !SameAirport(finalAirport.Ident, preliminary.AirportIdent) &&
-                RunwayResolver.Select(record, new[] { preliminary }) == null;
-            if (!contradiction)
-            {
-                AssignRunway(record, preliminary, preliminaryName);
-                journal?.Record(0, "landing_site", "approach_runway_fallback", record.Airport + " / " + record.Runway);
                 return Changed();
             }
-            journal?.Record(0, "landing_site", "approach_runway_conflicts_with_actual_airport",
-                preliminary.AirportIdent + " / " + preliminaryName + "; actual airport: " + finalAirport!.Ident);
+        }
+
+        if (!snapshot.PreliminaryRunwayCandidatesComplete)
+            journal?.Record(0, "landing_site", "approach_candidates_incomplete",
+                "The approach runway candidate set was incomplete. Airport identity remains usable independently.");
+        else
+        {
+            // A complete, nonempty final set owns the measurement even when
+            // the contact is ambiguous. Never retry against a smaller subset.
+            var useFinal = snapshot.FinalRunwayCandidatesComplete && snapshot.FinalRunways.Count > 0;
+            var candidates = useFinal ? snapshot.FinalRunways : snapshot.PreliminaryRunways;
+            if (!useFinal)
+            {
+                var measured = RunwayResolver.Select(record, candidates, journal, out ambiguous);
+                if (measured != null)
+                {
+                    AssignRunway(record, measured, RunwayResolver.NameForDirection(record, measured));
+                    journal?.Record(0, "landing_site", "preliminary_geometry_selected", record.Airport + " / " + record.Runway);
+                    return Changed();
+                }
+            }
+
+            var fallback = SelectFallback(record, snapshot, candidates, useFinal, ambiguous, finalAirport, journal, out var name);
+            if (fallback != null)
+            {
+                AssignRunway(record, fallback, name);
+                journal?.Record(0, "landing_site", ambiguous ? "approach_confirms_pavement" : "approach_runway_fallback",
+                    record.Airport + " / " + record.Runway);
+                return Changed();
+            }
         }
 
         var airport = finalAirport;
@@ -102,6 +111,32 @@ internal static class LandingSiteResolver
         bool Changed() => !string.Equals(oldAirport, record.Airport, StringComparison.Ordinal) ||
             oldDistance != record.AirportDistanceNauticalMiles || oldRunway != record.Runway ||
             !ReferenceEquals(oldGeometry, record.RunwayGeometry);
+    }
+
+    private static RunwayFacility? SelectFallback(LandingRecord record, EpisodeFacilitySnapshot snapshot,
+        IReadOnlyList<RunwayFacility> candidates, bool useFinal, bool ambiguous, AirportFacility? finalAirport,
+        TelemetryDecisionJournal? journal, out string name)
+    {
+        if (ambiguous)
+        {
+            // Adjacent strips may overlap only in the error margins. Require
+            // unique physical pavement AND an independent approach match
+            // against the same full set, including the direction of travel.
+            var pavement = RunwayResolver.Select(record, candidates, null, out _, allowTolerance: false);
+            var projected = SelectApproach(snapshot.ApproachSamples, candidates, out name, journal);
+            return pavement != null && ReferenceEquals(projected, pavement) &&
+                name == RunwayResolver.NameForDirection(record, pavement) ? pavement : null;
+        }
+
+        var intended = SelectApproach(snapshot.ApproachSamples, snapshot.PreliminaryRunways, out name, journal);
+        if (intended == null) return null;
+        var current = !useFinal ? intended : candidates.FirstOrDefault(r => r.HasValidGeometry && !r.IsWater &&
+            SameAirport(r.AirportIdent, intended.AirportIdent) && r.PrimaryName == intended.PrimaryName &&
+            r.SecondaryName == intended.SecondaryName);
+        if (current != null && !RunwayResolver.OutsideStrip(record, current) &&
+            (finalAirport == null || SameAirport(finalAirport.Ident, current.AirportIdent))) return current;
+        journal?.Record(0, "landing_site", "approach_runway_conflicts_with_contact", intended.AirportIdent + " / " + name);
+        return null;
     }
 
     // Extrapolate recorded movement to the runway threshold, never aircraft

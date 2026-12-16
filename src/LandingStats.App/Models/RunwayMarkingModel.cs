@@ -39,11 +39,12 @@ internal sealed class RunwayMarkingModel
     private TelemetryDecisionJournal? _journal;
     public static bool UsesFaaConvention(RunwayFacility runway) => RunwayMarkingConvention.UsesFaa(runway);
 
-    internal static Approach? ResolveApproach(RunwayFacility runway, bool secondary, TelemetryDecisionJournal? journal = null)
+    internal static Approach? ResolveApproach(RunwayFacility runway, bool secondary, TelemetryDecisionJournal? journal = null,
+        bool allowIls = true)
     {
         if (!runway.HasValidGeometry)
         { journal?.Record(0, "replay.markings", "invalid_runway", "Guidance cannot be projected without valid runway geometry."); return null; }
-        var ils = secondary ? runway.SecondaryIlsGlideSlope : runway.PrimaryIlsGlideSlope;
+        var ils = !allowIls ? null : secondary ? runway.SecondaryIlsGlideSlope : runway.PrimaryIlsGlideSlope;
         if (ils != null && ils.HasValidGeometry)
         {
             RunwayResolver.OffsetMeters(runway.LatitudeDegrees, runway.LongitudeDegrees,
@@ -91,6 +92,21 @@ internal sealed class RunwayMarkingModel
         { journal?.Record(0, "replay.markings", "paint_unavailable", "Runway geometry, surface or dimensions do not support painted markings."); return result; }
         var primary = ResolveApproach(runway, false, journal);
         var secondary = ResolveApproach(runway, true, journal);
+        bool Overlap() => (primary?.ThresholdFromEndMeters ?? runway.PrimaryThresholdOffsetMeters ?? 0) +
+            (secondary?.ThresholdFromEndMeters ?? runway.SecondaryThresholdOffsetMeters ?? 0) >= runway.LengthMeters;
+        if (Overlap() && (primary?.UsesIls == true || secondary?.UsesIls == true))
+        {
+            journal?.Record(0, "replay.markings", "ils_thresholds_conflict",
+                "Projected thresholds leave no usable runway. Re-evaluate both ends with visual guidance.");
+            primary = ResolveApproach(runway, false, journal, allowIls: false);
+            secondary = ResolveApproach(runway, true, journal, allowIls: false);
+        }
+        if (Overlap())
+        {
+            journal?.Record(0, "replay.markings", "thresholds_overlap",
+                "Conflicting visual guidance omitted. Retain pavement markings independent of guidance.");
+            primary = secondary = null;
+        }
         var half = runway.LengthMeters / 2;
         result.Designation(runway, primary, secondary, false);
         result.Designation(runway, secondary, primary, true);

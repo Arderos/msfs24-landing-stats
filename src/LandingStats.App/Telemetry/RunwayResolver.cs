@@ -33,6 +33,13 @@ internal static class RunwayResolver
     // This is a conservative visual association, not a runway-incursion detector.
     public static RunwayFacility? Select(LandingRecord record, IEnumerable<RunwayFacility> runways, TelemetryDecisionJournal? journal = null)
     {
+        return Select(record, runways, journal, out _);
+    }
+
+    internal static RunwayFacility? Select(LandingRecord record, IEnumerable<RunwayFacility> runways,
+        TelemetryDecisionJournal? journal, out bool ambiguous, bool allowTolerance = true)
+    {
+        ambiguous = false;
         if (!TryTrackHeading(record, out var trackHeading) ||
             !record.TouchdownLatitudeDegrees.HasValue || !record.TouchdownLongitudeDegrees.HasValue)
         {
@@ -62,18 +69,11 @@ internal static class RunwayResolver
                     new Dictionary<string, double> { ["axis_difference_deg"] = Math.Min(headingDifference, 180 - headingDifference) });
                 continue;
             }
-            OffsetMeters(runway.LatitudeDegrees, runway.LongitudeDegrees, latitude, longitude, out var east, out var north);
-            var heading = runway.HeadingTrueDegrees * Math.PI / 180;
-            var along = east * Math.Sin(heading) + north * Math.Cos(heading);
-            var across = east * Math.Cos(heading) - north * Math.Sin(heading);
-            var withinBounds = Math.Abs(along) <= runway.LengthMeters / 2 + 30 && Math.Abs(across) <= runway.WidthMeters / 2 + 10;
-            journal?.Record(0, "runway", withinBounds ? "candidate_within_bounds" : "candidate_position_rejected",
-                runway.AirportIdent + " / " + runway.PrimaryName,
-                new Dictionary<string, double> { ["along_m"] = along, ["across_m"] = across });
-            if (!withinBounds) continue;
+            if (!WithinBounds(runway, latitude, longitude, journal, allowTolerance)) continue;
             // Parallel or crossing runways can genuinely be ambiguous. Do not pick one by ARP distance.
             if (match != null)
             {
+                ambiguous = true;
                 journal?.Record(0, "runway", "ambiguous_runways", "Multiple candidates satisfy heading and bounds; no runway is selected.");
                 return null;
             }
@@ -81,6 +81,25 @@ internal static class RunwayResolver
         }
         if (match == null) journal?.Record(0, "runway", "no_matching_runway", "No facility candidate satisfies the recorded track and position.");
         return match;
+    }
+
+    internal static bool OutsideStrip(LandingRecord record, RunwayFacility runway) =>
+        record.TouchdownLatitudeDegrees is double latitude && record.TouchdownLongitudeDegrees is double longitude &&
+        ValidPosition(latitude, longitude) && !WithinBounds(runway, latitude, longitude, null);
+
+    private static bool WithinBounds(RunwayFacility runway, double latitude, double longitude, TelemetryDecisionJournal? journal,
+        bool allowTolerance = true)
+    {
+        OffsetMeters(runway.LatitudeDegrees, runway.LongitudeDegrees, latitude, longitude, out var east, out var north);
+        var heading = runway.HeadingTrueDegrees * Math.PI / 180;
+        var along = east * Math.Sin(heading) + north * Math.Cos(heading);
+        var across = east * Math.Cos(heading) - north * Math.Sin(heading);
+        var withinBounds = Math.Abs(along) <= runway.LengthMeters / 2 + (allowTolerance ? 30 : 0) &&
+            Math.Abs(across) <= runway.WidthMeters / 2 + (allowTolerance ? 10 : 0);
+        journal?.Record(0, "runway", withinBounds ? "candidate_within_bounds" : "candidate_position_rejected",
+            runway.AirportIdent + " / " + runway.PrimaryName,
+            new Dictionary<string, double> { ["along_m"] = along, ["across_m"] = across });
+        return withinBounds;
     }
 
     public static string NameForDirection(LandingRecord record, RunwayFacility runway) =>
@@ -91,6 +110,7 @@ internal static class RunwayResolver
     {
         heading = 0;
         LandingSeriesPoint? first = null, last = null;
+        var trimmed = false;
         foreach (var point in record.Series.Where(p => p.TimeSeconds >= -2 && p.TimeSeconds <= .5))
         {
             if (!point.LatitudeDegrees.HasValue || !point.LongitudeDegrees.HasValue ||
@@ -99,7 +119,15 @@ internal static class RunwayResolver
             if (last != null)
             {
                 var interval = point.TimeSeconds - last.TimeSeconds;
-                if (interval < 0 || interval > .5) return false;
+                if (interval < 0) return false;
+                if (interval > .5)
+                {
+                    // Ignore a disconnected lead-in only when the new track still
+                    // includes touchdown. Never measure across missing motion.
+                    if (point.TimeSeconds >= 0) return false;
+                    trimmed = true;
+                    first = point;
+                }
                 if (interval == 0)
                 {
                     // AIR and GROUND can share an instant. Keep the first position for heading,
@@ -113,7 +141,7 @@ internal static class RunwayResolver
             first ??= point;
             last = point;
         }
-        if (first == null || last == null) return false;
+        if (first == null || last == null || (trimmed && last.TimeSeconds < 0)) return false;
         var elapsed = last.TimeSeconds - first.TimeSeconds;
         if (elapsed < .2) return false;
         OffsetMeters(first.LatitudeDegrees!.Value, first.LongitudeDegrees!.Value,
