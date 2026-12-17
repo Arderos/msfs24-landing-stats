@@ -196,12 +196,18 @@ internal static class MetadataQuarantineRegressionTests
             "Metadata quarantine became an analysis error or a terminal episode marker.");
 
         var restartedStore = new EpisodeTransactionStore(store.Root, store.Engine); var restarted = Owner(restartedStore);
+        // StartAsync signals readiness before the first scan. Let the new owner
+        // observe this episode in quarantine before publishing the repaired file.
+        var inspected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        restarted.Recovered += episode => { if (episode == id) inspected.TrySetResult(true); };
         using (var generation = new ManagedComponentGeneration(2, restarted.RunAsync))
         {
             try
             {
                 await generation.StartAsync(CancellationToken.None);
-                File.WriteAllBytes(path, valid); restarted.Wake();
+                await Until(() => inspected.Task.IsCompleted, "Restart did not inspect the quarantined episode.");
+                DurableFile.Write(path, stream => stream.Write(valid, 0, valid.Length));
+                restarted.Wake();
                 await Until(() => restartedStore.Read(id).Stage == EpisodeWorkStage.Completed,
                     "Episode owner did not resume the repaired transaction.");
             }
@@ -241,7 +247,8 @@ internal static class MetadataQuarantineRegressionTests
             Check(File.ReadAllText(path) == "broken metadata with inaccessible quarantine receipt" &&
                 File.ReadAllText(Directory.GetFiles(directory, "metadata-failure.json.corrupt-*").Single()) == "interrupted receipt",
                 "Quarantine recovery modified the original metadata or discarded its damaged receipt.");
-            File.WriteAllBytes(path, valid); owner.Wake();
+            DurableFile.Write(path, stream => stream.Write(valid, 0, valid.Length));
+            owner.Wake();
             await Until(() => store.Read(id).Stage == EpisodeWorkStage.Completed, "Receipt failure poisoned later metadata repair.");
             Check(projection.Snapshot.Failure == null && !store.HasFailed(id), "Repaired metadata retained an active or terminal failure.");
         }
