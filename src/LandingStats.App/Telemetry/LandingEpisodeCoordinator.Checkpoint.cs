@@ -92,11 +92,18 @@ internal sealed partial class LandingEpisodeCoordinator
         value._aircraftOnGround = RuntimeCheckpointCodec.ReadNullableBool(reader);
         value._simulator = RuntimeCheckpointCodec.ReadText(reader); value._aircraftTitle = RuntimeCheckpointCodec.ReadText(reader);
         value._aircraftType = RuntimeCheckpointCodec.ReadText(reader); value._aircraftModel = RuntimeCheckpointCodec.ReadText(reader);
+        value._sourcePolicy = new Core.AircraftSourcePolicy(value._aircraftTitle, value._aircraftType, value._aircraftModel);
         value._episodeSimulator = RuntimeCheckpointCodec.ReadText(reader); value._episodeAircraftTitle = RuntimeCheckpointCodec.ReadText(reader);
         value._episodeAircraftType = RuntimeCheckpointCodec.ReadText(reader); value._episodeAircraftModel = RuntimeCheckpointCodec.ReadText(reader);
         var sources = new string[RuntimeCheckpointCodec.ReadCount(reader, 64)]; for (var i = 0; i < sources.Length; i++) sources[i] = RuntimeCheckpointCodec.ReadText(reader);
         value._episodeControlSources = sources;
         value._lastKinematicFrame = RuntimeCheckpointCodec.ReadSample(reader); value._preRoll.RestoreCheckpoint(reader); value._rejectedContactBatcher.RestoreCheckpoint(reader);
+        foreach (var frame in value._preRoll) frame.SourceEvidence = value._sourcePolicy.Apply(frame.SourceEvidence);
+        if (value._episodeSamples != null)
+        {
+            var policy = new Core.AircraftSourcePolicy(value._episodeAircraftTitle, value._episodeAircraftType, value._episodeAircraftModel);
+            foreach (var frame in value._episodeSamples) frame.SourceEvidence = policy.Apply(frame.SourceEvidence);
+        }
         value._sdkStateKnown = RuntimeCheckpointCodec.ReadBoolean(reader); value._sdkSimRunning = RuntimeCheckpointCodec.ReadNullableBool(reader); value._sdkPauseFlags = reader.ReadInt32();
         value._flightBlock = (FlightBlock)RuntimeCheckpointCodec.ReadCount(reader, 127); value._cancelledFlightBlocks = (FlightBlock)RuntimeCheckpointCodec.ReadCount(reader, 127);
         value._sdkFlightSeen = RuntimeCheckpointCodec.ReadBoolean(reader); value._sdkSuspended = RuntimeCheckpointCodec.ReadBoolean(reader);
@@ -111,8 +118,8 @@ internal sealed partial class LandingEpisodeCoordinator
             value._resumeCaptureBelowGate = RuntimeCheckpointCodec.ReadBoolean(reader);
             if (RuntimeCheckpointCodec.ReadBoolean(reader))
             {
-                value._lastReplayEvidence = Core.ReplaySourceEvidenceCodec.Read(reader);
-                value._replaySourceAssessor.Observe(value._lastReplayEvidence);
+                value._lastReplayEvidence = value._sourcePolicy.Apply(Core.ReplaySourceEvidenceCodec.Read(reader));
+                value._replaySourceAssessor.ObserveForRecording(value._lastReplayEvidence);
             }
             value._pendingReplayFrames.AddRange(RuntimeCheckpointCodec.ReadSamples(reader, PreRollMaximumSamples));
             value._pendingReplayCoalesced = RuntimeCheckpointCodec.ReadCount(reader, int.MaxValue);
@@ -125,10 +132,10 @@ internal sealed partial class LandingEpisodeCoordinator
             value._replayApproachDiscarded = RuntimeCheckpointCodec.ReadBoolean(reader);
             value._requireReplayHandoffHistory = RuntimeCheckpointCodec.ReadBoolean(reader);
         }
-        if (version >= 0x3543454c) value._contactContinuity.RestoreSourceCheckpoint(reader);
+        if (version >= 0x3543454c) value._contactContinuity.RestoreSourceCheckpoint(reader, value._sourcePolicy);
         if (version >= 0x3643454c) value._contactContinuity.RestoreGroundCheckpoint(reader);
         if (version >= 0x3743454c) value._contactContinuity.RestoreCumulativeCheckpoint(reader);
-        if (version >= 0x3843454c) value._contactContinuity.RestoreGroundRevisionCheckpoint(reader);
+        if (version >= 0x3843454c) value._contactContinuity.RestoreGroundRevisionCheckpoint(reader, value._sourcePolicy);
         if (version >= 0x3943454c) value._contactContinuity.RestorePauseCheckpoint(reader);
         if (version >= 0x4143454c)
         {

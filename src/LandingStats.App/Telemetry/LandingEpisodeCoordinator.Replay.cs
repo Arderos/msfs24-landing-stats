@@ -21,7 +21,7 @@ internal sealed partial class LandingEpisodeCoordinator
     private bool ProcessReplaySource(TelemetrySample sample)
     {
         var evidence = sample.SourceEvidence;
-        var assessment = _replaySourceAssessor.Observe(evidence);
+        var assessment = _replaySourceAssessor.ObserveForRecording(evidence);
         _lastReplayEvidence = evidence;
         if (assessment.Kind == ReplaySourceKind.ConfirmedSdkReplay && (_flightBlock & FlightBlock.Replay) == 0)
             HandleFlowEvent(SimulatorFlowEvent.REPLAY_START);
@@ -46,7 +46,9 @@ internal sealed partial class LandingEpisodeCoordinator
                 _requireReplayHandoffHistory = false;
                 // Pending frames have never entered the episode. Keep a real
                 // contact's available rollout; discard an unfinished approach.
+                var awaitingAircraft = !KnownMetadata(_aircraftTitle);
                 EndFlightSegment("external_replay_started");
+                if (awaitingAircraft) MetadataRequested?.Invoke(this, EventArgs.Empty);
                 _armed = false;
                 PublishCaptureStatus();
             }
@@ -55,21 +57,25 @@ internal sealed partial class LandingEpisodeCoordinator
         if (_externalReplayActive)
         {
             // A missing, old, partial or slewing observation is not evidence
-            // that the replay ended. A fresh release of all three axes is.
-            if (!HasFreshReleasedSource(evidence))
+            // that the replay ended. Require a fresh live pose for this aircraft.
+            if (!TelemetryContactPhysics.HasFreshLivePose(evidence))
             {
                 ObserveReplayApproach(sample);
                 return true;
             }
             _externalReplayActive = _replayActive = false;
+            // Metadata can arrive after the first moving observation. Retain the
+            // newly identified flight model across this handoff.
+            var (title, type, model) = (_aircraftTitle, _aircraftType, _aircraftModel);
             EndFlightSegment("external_replay_finished");
+            if (evidence!.AircraftControlsPose) SetMetadata(title, type, model);
             ResumeAfterReplay();
             MetadataRequested?.Invoke(this, EventArgs.Empty);
             PublishCaptureStatus();
         }
 
         if (assessment.Reason == ReplaySourceAssessmentReason.AwaitingMovement ||
-            (_pendingReplayFrames.Count != 0 && !HasFreshReleasedSource(evidence)))
+            (_pendingReplayFrames.Count != 0 && !TelemetryContactPhysics.HasFreshLivePose(evidence)))
         {
             // Usually one USER interval (250 ms). A stationary frozen aircraft
             // can remain here indefinitely: keep bounded endpoints, never turn
@@ -123,15 +129,6 @@ internal sealed partial class LandingEpisodeCoordinator
         if (_replayApproachDiscarded)
             RecordLifecycle("replay_landing_discarded", "Replay already reached the ground; discard the remaining approach, including live rollout and bounces.");
     }
-
-    private static bool HasFreshReleasedSource(ReplaySourceEvidence? evidence) => evidence != null &&
-        evidence.SdkReplay != SdkReplayState.Active && evidence.AgeSeconds >= 0 &&
-        evidence.AgeSeconds <= ReplaySourceAssessor.MaximumObservationAgeSeconds &&
-        evidence.Observation.Availability == SourceObservationAvailability.Available &&
-        evidence.Observation.FreezeMask == 0 && evidence.Observation.Slew == 0 &&
-        IsFinite(evidence.Observation.Latitude) && IsFinite(evidence.Observation.Longitude) &&
-        IsFinite(evidence.Observation.AltitudeFeet) && IsFinite(evidence.Observation.Pitch) &&
-        IsFinite(evidence.Observation.Bank) && IsFinite(evidence.Observation.Heading);
 
     private void ClearPendingReplayFrames()
     {

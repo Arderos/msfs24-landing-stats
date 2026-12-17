@@ -249,7 +249,7 @@ def physical_series(record, entries):
     return result, sorted(labels)
 
 
-def source_states(archive):
+def source_states(archive, *, aircraft_control=False):
     """Tri-state provenance, aligned to original CSV rows (including duplicates)."""
     if 'source-state.bin' not in {entry.filename for entry in archive.infolist()}:
         return None
@@ -269,7 +269,9 @@ def source_states(archive):
             if sdk == 1 and availability != 4:  # Gap has no authoritative observation.
                 state = False
             elif availability == 2 and 0 <= (frame - observed) / frequency <= MAX_SOURCE_AGE:
-                if mask or slew:
+                # The recorder identifies flight models that drive all axes
+                # during normal flight. Keep the original LSR1 observations.
+                if slew or (mask and not (aircraft_control and mask == 7 and all(map(math.isfinite, pose)))):
                     state = False
                 elif all(math.isfinite(value) for value in pose[:6]):
                     state = True
@@ -296,9 +298,9 @@ def contact_intervals(contact, points):
     return {'gear': contact.get('n'), 'intervals': intervals}
 
 
-def read_raw(archive):
+def read_raw(archive, *, aircraft_control=False):
     """Only keep the numeric channels needed by analytics, not raw device blobs."""
-    points, states = [], source_states(archive)
+    points, states = [], source_states(archive, aircraft_control=aircraft_control)
     row_count = 0
     with archive.open('telemetry.csv') as stream:
         reader = csv.reader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline=''))
@@ -407,7 +409,11 @@ def build_analytics(archive, results, entries):
     records = results.get('records', [])
     if not records:
         return []
-    raw = read_raw(archive)
+    aircraft_control = any(
+        entry.get('component') == 'analysis.source' and entry.get('code') == 'source_observations'
+        and (number(object_value(entry.get('details'), 'decision details').get('aircraft_controlled_pose')) or 0) > 0
+        for entry in entries)
+    raw = read_raw(archive, aircraft_control=aircraft_control)
     output = []
     for record in records:
         summary = object_value(record.get('summary', record), 'summary')

@@ -264,7 +264,10 @@ retaining a value from an earlier descent; exact observations remain available.
 Physics pauses, segment changes and gaps over the client's 0.5-second replay
 interpolation limit are excluded. Optional LSR1 source observations exclude
 confirmed freeze, slew and SDK replay, using the client's 1.5-second observation
-freshness limit. Missing, stale or unavailable evidence remains unknown, with
+freshness limit. When the client's `analysis.source` decision reports
+`aircraft_controlled_pose`, a full freeze can represent normal flight-model
+control. The dashboard still excludes partial freezes, slew and SDK replay.
+Missing, stale or unavailable evidence remains unknown, with
 checked-frame coverage exposed in flight details. Physical inputs retain recorded amplitude and
 time, use profile or journal binding polarity, and expire at the client's
 0.25-second freshness limit. Device/catalog changes never join unrelated axes.

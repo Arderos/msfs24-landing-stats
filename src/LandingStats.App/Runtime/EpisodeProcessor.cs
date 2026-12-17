@@ -18,11 +18,14 @@ internal sealed class EpisodeProcessor
     public EpisodeProcessor(FlightModelGeometryResolver resolver, LandingRepository repository, object repositoryGate)
     { _flightModelGeometryResolver = resolver; _repository = repository; _landingRepositoryGate = repositoryGate; }
 
+    private static IReadOnlyList<TelemetrySample> AnalysisSource(LandingEpisodeEventArgs episode) =>
+        new AircraftSourcePolicy(episode.AircraftTitle, episode.AircraftType, episode.AircraftModel).ForAnalysis(episode.Samples);
+
     internal async Task<EpisodeGeometryData> ResolveGeometryAsync(StoredEpisodeInput input, EpisodeWorkManifest manifest)
     {
         var journal = new TelemetryDecisionJournal(); var snapshots = new List<AnalysisGeometrySnapshot?>();
         if (!input.Episode.IsDiagnosticOnly)
-            foreach (var rawSegment in TelemetryKinematicDiscontinuity.SplitPhysicalSegments(input.Episode.Samples))
+            foreach (var rawSegment in TelemetryKinematicDiscontinuity.SplitPhysicalSegments(AnalysisSource(input.Episode)))
             {
                 var segment = TelemetryDeduplicator.Deduplicate(TelemetryAnalysisFrames.Prepare(rawSegment));
                 if (segment.Count == 0 || ReplayTelemetryDetector.HasReplaySourceEvidence(rawSegment) || ReplayTelemetryDetector.IsReplayLike(segment)) { snapshots.Add(null); continue; }
@@ -43,7 +46,8 @@ internal sealed class EpisodeProcessor
         // Keep the capture's raw frames untouched for diagnostics. Every consumer
         // below (geometry, contact/G analysis, controls and 3D storage) must use
         // the same active-time sequence with confirmed SDK pauses removed.
-        var prepared = TelemetryAnalysisFrames.Prepare(eventArgs.Samples);
+        var source = AnalysisSource(eventArgs);
+        var prepared = TelemetryAnalysisFrames.Prepare(source);
         var samples = TelemetryDeduplicator.Deduplicate(prepared);
         var journal = eventArgs.DecisionJournal ?? new TelemetryDecisionJournal();
         if (geometryInputs != null)
@@ -71,7 +75,7 @@ internal sealed class EpisodeProcessor
         var anyAnalyzed = false;
         var segmentOrdinal = 0;
         var contactContinuity = new TelemetryContactContinuity();
-        foreach (var rawSegment in TelemetryKinematicDiscontinuity.SplitPhysicalSegments(eventArgs.Samples))
+        foreach (var rawSegment in TelemetryKinematicDiscontinuity.SplitPhysicalSegments(source))
         {
             var segmentId = StableRuntimeIdentity.Segment(eventArgs.PersistentId,
                 rawSegment.Count == 0 ? 0 : rawSegment[0].Sequence, segmentOrdinal++);
@@ -159,9 +163,11 @@ internal sealed class EpisodeProcessor
             ["frames"] = samples.Count, ["confirmed_sdk_replay"] = 0, ["externally_driven_pose"] = 0,
             ["suspicious_kinematics"] = 0, ["unknown"] = 0, ["stale_observation"] = 0, ["unavailable_observation"] = 0,
         };
+        var aircraftControlled = 0;
         foreach (var sample in samples)
         {
             var assessment = assessor.Observe(sample.SourceEvidence, replayLike);
+            if (sample.SourceEvidence?.AircraftControlsPose == true) aircraftControlled++;
             var key = assessment.Kind == ReplaySourceKind.ConfirmedSdkReplay ? "confirmed_sdk_replay" :
                 assessment.Kind == ReplaySourceKind.ExternallyDrivenPose ? "externally_driven_pose" :
                 assessment.Kind == ReplaySourceKind.SuspiciousKinematics ? "suspicious_kinematics" : "unknown";
@@ -170,7 +176,10 @@ internal sealed class EpisodeProcessor
             if (sample.SourceEvidence == null || sample.SourceEvidence.Observation.Availability != SourceObservationAvailability.Available)
                 counts["unavailable_observation"]++;
         }
+        if (aircraftControlled != 0) counts["aircraft_controlled_pose"] = aircraftControlled;
         journal.Record(TelemetryAnalysisFrames.TimeOf(samples[samples.Count - 1]), "analysis.source", "source_observations",
-            "Observed USER source control and evidence availability; SDK replay and externally driven pose are excluded by recording policy.", counts);
+            aircraftControlled != 0
+                ? "The aircraft flight model controls USER pose during full freeze. Raw motion evidence is retained."
+                : "Observed USER source control and evidence availability; SDK replay and externally driven pose are excluded by recording policy.", counts);
     }
 }

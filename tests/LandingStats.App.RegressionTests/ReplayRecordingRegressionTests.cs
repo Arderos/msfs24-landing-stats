@@ -25,10 +25,92 @@ internal static class ReplayRecordingRegressionTests
         UncertainObservationsCannotReleaseReplay();
         StationaryFreezeDoesNotProveReplay();
         SdkReplayAndExternalControlRemainIndependent();
+        AircraftFlightModelSurvivesRecordingAndAnalysis();
+        AircraftFlightModelRequiresIdentityAndLivePhysics();
         CheckpointRetainsPendingAndActiveReplay();
         InsufficientLiveHistoryIsNotScored();
         AnalysisRejectsReplayAndShortLiveCapture();
         ControlledInputs();
+    }
+
+    private static void AircraftFlightModelSurvivesRecordingAndAnalysis()
+    {
+        const string title = "ToLiss A346 PRO [Preset Pax]";
+        foreach (var lateIdentity in new[] { false, true })
+        {
+            var h = new Harness();
+            if (lateIdentity)
+            {
+                h.Replay(0);
+                Check(h.Status == "Recorder.ReplayActive", "Unknown aircraft inherited a flight model.");
+            }
+            h.Coordinator.SetMetadata(title, "Airbus", "A346");
+            h.Live(.5, .82, mask: 7);
+            h.Restore(h.Coordinator.CaptureCheckpoint());
+            h.Live(.84, 1.3, mask: 7);
+            h.Feed(Frame(1.32, true, 7));
+            h.Live(1.34, 17, true, 7);
+            var capture = h.Captures.Single();
+            Check(capture.AircraftTitle == title && !capture.IsDiagnosticOnly && capture.RecordedContacts.Count == 1,
+                "The aircraft's own full freeze prevented a live touchdown.");
+            Check(h.Raw.Count != 0 && h.Raw.All(f => f.SourceEvidence!.Observation.FreezeMask == 7),
+                "The flight model exception changed the raw observation.");
+
+            // Re-create the worker input from the wire format, without derived
+            // recorder state. Both geometry and analysis must apply the policy.
+            var bytes = ReplaySourceTimelineCodec.Encode(capture.Samples)!;
+            ReplaySourceTimelineCodec.Apply(bytes, capture.Samples);
+            Check(ReplayTelemetryDetector.HasReplaySourceEvidence(capture.Samples),
+                "The stored evidence lost the original moving freeze.");
+            var repository = new LandingRepository(Path.Combine(Path.GetTempPath(), capture.PersistentId.ToString("N")));
+            var processor = new EpisodeProcessor(new FlightModelGeometryResolver(Array.Empty<string>(), false), repository, new object());
+            var geometry = processor.ResolveGeometryAsync(new StoredEpisodeInput(new EpisodeInputMetadata(), capture),
+                new EpisodeWorkManifest { Id = capture.PersistentId }).GetAwaiter().GetResult();
+            var result = processor.ProcessAsync(capture, Array.Empty<AirportFacility>(), DateTime.UtcNow, false, geometry).GetAwaiter().GetResult();
+            Check(geometry.Segments.Single() != null && !result.ReplayLike && result.Records.Count == 1,
+                "Analysis rejected the recorded flight model or omitted its geometry.");
+            Check(bytes.SequenceEqual(ReplaySourceTimelineCodec.Encode(capture.Samples)!) &&
+                result.Decisions!.Entries.Any(e => e.Code == "source_observations" &&
+                    e.Details["externally_driven_pose"] > 0 && e.Details["aircraft_controlled_pose"] > 0),
+                "Source diagnostics did not retain both observed motion and aircraft control.");
+        }
+    }
+
+    private static void AircraftFlightModelRequiresIdentityAndLivePhysics()
+    {
+        foreach (var other in new[] { "Generic A340-600", "ToLiss A321", "A340-300 EIS2" })
+        {
+            var h = new Harness();
+            h.Coordinator.SetMetadata(other, "Airbus", "unknown");
+            h.Replay(0);
+            Check(h.Status == "Recorder.ReplayActive" && h.Raw.Count == 0, "Unrelated aircraft bypassed replay suppression.");
+        }
+        var a340 = new Harness();
+        a340.Coordinator.SetMetadata("toliss", "Airbus", "A346");
+        a340.Live(0, .5, mask: 7);
+        Check(a340.Coordinator.IsRecording, "Split aircraft metadata did not identify the flight model.");
+        a340.Feed(Frame(.52, true, 7, sdk: SdkReplayState.Active));
+        Check(a340.Status == "Recorder.ReplayActive" && !a340.Coordinator.HasContact, "Aircraft control overrode SDK replay.");
+        var changed = new Harness();
+        changed.Coordinator.SetMetadata("ToLiss A346", "Airbus", "A346");
+        changed.Live(0, .5, mask: 7);
+        changed.Coordinator.HandleFlowEvent(SimulatorFlowEvent.FLT_LOAD);
+        changed.Coordinator.HandleFlowEvent(SimulatorFlowEvent.FLT_LOADED);
+        changed.Coordinator.SetMetadata("Other aircraft", "Airbus", "A320");
+        changed.Replay(1);
+        Check(changed.Status == "Recorder.ReplayActive", "Aircraft control leaked across a flight change.");
+        foreach (var interrupted in new[] { Frame(0, mask: 1), Frame(0, mask: 7, slew: 1) })
+        {
+            var h = new Harness();
+            h.Coordinator.SetMetadata("ToLiss A340-600", "Airbus", "unknown");
+            h.Feed(interrupted);
+            Check(TelemetryContactPhysics.IsBlocked(interrupted), "Partial freeze or slew became aircraft control.");
+            h.Feed(Frame(.02, mask: 7));
+            h.Restore(h.Coordinator.CaptureCheckpoint());
+            h.Feed(Frame(.04, mask: 7));
+            h.Feed(Frame(.06, true, 7));
+            Check(h.Coordinator.HasContact, "Valid airborne evidence did not release a prior interruption after restart.");
+        }
     }
 
     private static void ReplayDiscardsApproachAndPendingContact()

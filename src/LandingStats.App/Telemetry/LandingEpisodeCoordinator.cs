@@ -48,6 +48,7 @@ internal sealed partial class LandingEpisodeCoordinator
     internal void SetMetadata(string title, string type, string model)
     {
         _aircraftTitle = title; _aircraftType = type; _aircraftModel = model;
+        _sourcePolicy = new AircraftSourcePolicy(title, type, model);
         // SIM_FRAME can start an approach before the slower metadata reply.
         // Complete missing fields while this episode still owns the connection,
         // but never relabel an already identified episode with another aircraft.
@@ -172,6 +173,7 @@ internal sealed partial class LandingEpisodeCoordinator
     private string _aircraftTitle = "Unknown aircraft";
     private string _aircraftType = "unknown";
     private string _aircraftModel = "unknown";
+    private AircraftSourcePolicy _sourcePolicy;
     private bool _replayActive;
     private bool? _aircraftOnGround;
     private TelemetrySample? _lastKinematicFrame;
@@ -180,6 +182,7 @@ internal sealed partial class LandingEpisodeCoordinator
     internal void ProcessSample(TelemetrySample sample)
     {
         if (_stopped) throw new ObjectDisposedException(nameof(LandingEpisodeCoordinator));
+        sample.SourceEvidence = _sourcePolicy.Apply(sample.SourceEvidence);
         // Source control can begin while paused, inactive or awaiting replay
         // classification. Retain the interruption before any of those paths
         // withhold this row from the live contact detector.

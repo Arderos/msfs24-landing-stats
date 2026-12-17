@@ -91,6 +91,13 @@ public sealed class TelemetrySample
     // channel and does not change existing telemetry fingerprints or CSV columns.
     public ReplaySourceEvidence? SourceEvidence { get; set; }
 
+    internal TelemetrySample WithSourceEvidence(ReplaySourceEvidence? evidence)
+    {
+        var copy = (TelemetrySample)MemberwiseClone();
+        copy.SourceEvidence = evidence;
+        return copy;
+    }
+
     // Only an analysis-owned inactive sentinel sets this marker. It is not a
     // simulator observation and is deliberately absent from the raw CSV schema.
     public TelemetryPositionDiscontinuity? AnalysisDiscontinuity { get; internal set; }
