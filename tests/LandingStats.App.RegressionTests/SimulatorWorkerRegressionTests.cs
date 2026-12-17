@@ -112,11 +112,16 @@ internal static class SimulatorWorkerRegressionTests
         transport.Command(lookup);
         transport.Command(lookup); // Lost command ACK must not repeat a native query.
         transport.Command(new SceneryCommandMessage(1, lookup.Episode, 1, lookup.Lookup, lookup.Stage, 43, 23, witnessQpc: lookup.WitnessQpc));
-        await Until(() => transport.Messages.Any(item => item.Payload is SceneryChunkMessage), "Source did not answer the lookup.");
+        await Until(() => transport.Messages.Any(item => item.Payload is SceneryChunkMessage chunk && chunk.Completed),
+            "Source did not finish optional scenery enrichment.");
         var received = new List<IReadOnlyList<RunwayFacility>>();
         var port = new RemoteSceneryQueryPort(_ => { }, () => new SceneryLookupContext(lookup.Episode, 1, lookup.Lookup, lookup.Stage), received.Add);
         port.Connect(identity, 1); port.Request(42, 23);
-        foreach (var message in transport.Messages.Where(item => item.Payload is SceneryChunkMessage)) port.Accept(message);
+        var chunks = transport.Messages.Where(item => item.Payload is SceneryChunkMessage).ToArray();
+        foreach (var message in chunks.Where(m => !((SceneryChunkMessage)m.Payload).Completed)) port.Accept(message);
+        Check(port.Snapshot.CandidatesComplete && port.Snapshot.Runways.Single().WidthMeters == 45 && received.Count == 0,
+            "The complete base set must arrive before optional replies without settling the lookup.");
+        foreach (var message in chunks.Where(m => ((SceneryChunkMessage)m.Payload).Completed)) port.Accept(message);
         Check(received.Count == 1 && received[0].Single().WidthMeters == 45, "Worker scenery did not survive the transport contract.");
         source!.PendingFlow = (int)SimulatorFlowEvent.FLT_LOAD;
         transport.Command(new WorkerCommandMessage(WorkerCommand.Metadata));
@@ -224,7 +229,12 @@ internal static class SimulatorWorkerRegressionTests
         public bool CanQuery => IsConnected;
         public IReadOnlyList<AirportFacility> CachedAirports => Array.Empty<AirportFacility>();
         public SceneryQuerySnapshot Snapshot => new SceneryQuerySnapshot(new[] { new RunwayFacility { AirportIdent = "TEST", WidthMeters = 45 } }, Array.Empty<AirportFacility>(), true, true, 1, 1);
-        public void Request(double latitude, double longitude) { Observe(); QueryCalls++; SceneryRevision++; _scenery.FinishRunwayLookupStage(Snapshot.Runways); }
+        public void Request(double latitude, double longitude)
+        {
+            Observe(); QueryCalls++; SceneryRevision++;
+            ((ISceneryProgressObserver)_scenery).BaseRunwaysReady();
+            _scenery.FinishRunwayLookupStage(Snapshot.Runways);
+        }
         public void Reset() { Observe(); SceneryRevision++; }
         public void Cancel(string reason) { Observe(); }
     }

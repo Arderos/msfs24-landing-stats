@@ -78,6 +78,28 @@ internal sealed class PreRollBuffer : IEnumerable<TelemetrySample>
         }
     }
 
+    // A file can close in mid-air. Retain the continuous approach with
+    // its original receipt times, but never replay a previous contact.
+    internal void RetainAirborneTail()
+    {
+        var node = _entries.Last;
+        var segment = node?.Value.Sample.FlightSegment;
+        while (node != null)
+        {
+            var sample = node.Value.Sample;
+            if (sample.FlightSegment != segment || sample.OnGround || !sample.MotionSimulation ||
+                sample.SimulatorState == TelemetrySimulatorState.Inactive) break;
+            node = node.Previous;
+        }
+        while (node != null)
+        {
+            var previous = node.Previous;
+            _entries.Remove(node);
+            node = previous;
+        }
+        if (_entries.Count == 0) Clear();
+    }
+
     public void Clear()
     {
         _entries.Clear();

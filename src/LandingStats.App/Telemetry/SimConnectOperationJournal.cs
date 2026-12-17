@@ -33,6 +33,15 @@ internal sealed class SimConnectOperationJournal
     }
 
     internal string? Name(uint packet) => _operations.TryGetValue(packet, out var op) ? op.Name : null;
+    // Retain packet ownership for the same bounded lifetime as the
+    // operation. A late exception cannot belong to a newer recording.
+    internal void RetireFacilityPacket(uint packet)
+    {
+        if (_operations.TryGetValue(packet, out var operation)) operation.FacilityRetired = true;
+    }
+    internal bool IsRetiredFacilityPacket(uint packet) =>
+        _operations.TryGetValue(packet, out var operation) && operation.FacilityRetired;
+
     internal bool IsOptional(uint packet) => _operations.TryGetValue(packet, out var op) && op.Optional;
     internal bool IsRequiredDefinition(uint packet) => _operations.TryGetValue(packet, out var op) && !op.Optional &&
         op.Definition.HasValue && !op.Request.HasValue;
@@ -64,6 +73,7 @@ internal sealed class SimConnectOperationJournal
         { Name = name; Optional = optional; Request = request; Definition = definition; Event = eventId; Period = period; Flags = flags; }
         internal string Name { get; }
         internal bool Optional { get; }
+        internal bool FacilityRetired { get; set; }
         internal uint? Request { get; }
         internal uint? Definition { get; }
         internal uint? Event { get; }

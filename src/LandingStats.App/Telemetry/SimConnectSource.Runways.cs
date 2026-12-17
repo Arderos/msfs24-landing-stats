@@ -51,7 +51,7 @@ internal sealed partial class SimConnectSource
         _stageAirports = Array.Empty<AirportFacility>();
         _airportFacilityRequestPending = false;
         _pendingAirportFacilities = null;
-        _airportFacilityRequestPacket = null;
+        RetireAirportRequestPacket();
         _runwayLookupExpires = 0;
         _runwayDiagnosticEntries = 0;
     }
@@ -92,11 +92,17 @@ internal sealed partial class SimConnectSource
         }
     }
 
+    private void RetireAirportRequestPacket()
+    {
+        if (_airportFacilityRequestPacket is uint packet) _simConnectOperations.RetireFacilityPacket(packet);
+        _airportFacilityRequestPacket = null;
+    }
+
     private void CompleteAirportLookupFailure(string reason)
     {
         _airportFacilityRequestPending = false;
         _pendingAirportFacilities = null;
-        _airportFacilityRequestPacket = null;
+        RetireAirportRequestPacket();
         if (!_runwayAwaitingAirportFacilities) return;
         _runwayAwaitingAirportFacilities = false;
         _runwayLookupStarted = true;
@@ -277,6 +283,8 @@ internal sealed partial class SimConnectSource
             {
                 _runways[request.Airport.Key] = runways;
                 foreach (var runway in runways) RecordRunwayGeometry(runway);
+                if (BaseRunwayCandidatesComplete() && _scenery is ISceneryProgressObserver observer)
+                    observer.BaseRunwaysReady();
                 if (runways.Count > 0)
                 {
                     RequestRunwayThresholds(sender, request.Airport);
@@ -583,7 +591,11 @@ internal sealed partial class SimConnectSource
     {
         _runwayRequests.Remove(id);
         _ilsRequests.Remove(id);
-        foreach (var packet in _runwayPackets.Where(item => item.Value == id).Select(item => item.Key).ToArray()) _runwayPackets.Remove(packet);
+        foreach (var packet in _runwayPackets.Where(item => item.Value == id).Select(item => item.Key).ToArray())
+        {
+            _simConnectOperations.RetireFacilityPacket(packet);
+            _runwayPackets.Remove(packet);
+        }
     }
 
     private void ResetRunwayConnection()
@@ -617,7 +629,7 @@ internal sealed partial class SimConnectSource
         _runwayBatchActive = false;
         _airportFacilityRequestPending = false;
         _pendingAirportFacilities = null;
-        _airportFacilityRequestPacket = null;
+        RetireAirportRequestPacket();
         _runwayAwaitingAirportFacilities = false;
         _runwayLookupStarted = true;
     }

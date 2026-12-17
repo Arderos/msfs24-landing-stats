@@ -14,11 +14,87 @@ internal static class RolloutGroupingRegressionTests
 {
     public static void RunAll()
     {
+        ContactOnFirstFrameOfNextCapture();
+        DepartureRecontacts();
+        RecoveryRequiresFlightEvidence();
+        RecoveryDoesNotRequireADenseTouchdownFit();
         VersionNineRolloutContinues(afterCapture: false);
         VersionNineRolloutContinues(afterCapture: true);
         foreach (var recover in new[] { false, true }) RolloutAndTouchAndGo(recover);
         NewSourceOrFlightStartsANewLanding(sourceInterrupted: true);
         NewSourceOrFlightStartsANewLanding(sourceInterrupted: false);
+    }
+
+    private static void ContactOnFirstFrameOfNextCapture()
+    {
+        using var pipeline = new ReportPipelineFixture();
+        var flight = new ReplayRecordingRegressionTests.Harness();
+        for (var tick = 0; tick <= 170; tick++)
+        {
+            var time = tick / 10.0;
+            flight.Feed(Frame(time, time < 2 ? (2 - time) * 5 : Arc(time, 12, 17.1, 4),
+                time < 2 ? -5 : time < 14.5 ? 4 : -4));
+        }
+        Check(flight.Captures.Count == 1 && !flight.Captures[0].Samples.Last().OnGround, "Fixture must end airborne.");
+        flight.Restore(flight.Coordinator.CaptureCheckpoint());
+        for (var tick = 171; tick <= 325; tick++) flight.Feed(Frame(tick / 10.0, 0, 0));
+        flight.Coordinator.Stop();
+        var records = flight.Captures.SelectMany(c => AnalyzeDurable(pipeline, c)).ToArray();
+        Check(records.Length == 2 && records[1].ContactNumber == 2 && records[0].RecordingEpisodeId == records[1].RecordingEpisodeId,
+            "The first frame of the second file must retain its airborne witness and landing identity.");
+        Check(flight.Captures[1].Samples.TakeWhile(s => !s.OnGround).Count() > 2 && pipeline.Repository.LoadAll().Count == 2,
+            "Lost the fit history or replayed a contact from the previous capture.");
+    }
+
+    private static void RecoveryRequiresFlightEvidence()
+    {
+        var flight = new ReplayRecordingRegressionTests.Harness();
+        flight.Coordinator.HandleFlowEvent(SimulatorFlowEvent.BACK_ON_TRACK_DONE);
+        flight.Restore(flight.Coordinator.CaptureCheckpoint());
+        for (var tick = 0; tick < 4; tick++) flight.Feed(Frame(tick * .02, tick % 2 == 0 ? .1 : 0, -2));
+        for (var tick = 4; tick < 100; tick++) flight.Feed(Frame(tick * .02, Math.Max(0, 1 - tick * .02), -1));
+        flight.Coordinator.Stop();
+        Check(flight.Captures.Count(c => !c.IsDiagnosticOnly) == 1 &&
+            flight.Captures.Single(c => !c.IsDiagnosticOnly).RecordedContacts.Single().Number == 1 &&
+            flight.Captures.Any(c => c.IsDiagnosticOnly), "Recovery settling was counted or a fresh low approach was lost.");
+    }
+
+    private static void RecoveryDoesNotRequireADenseTouchdownFit()
+    {
+        foreach (var startsGrounded in new[] { true, false })
+        {
+            var flight = new ReplayRecordingRegressionTests.Harness();
+            flight.Coordinator.HandleFlowEvent(SimulatorFlowEvent.BACK_ON_TRACK_START);
+            flight.Coordinator.HandleFlowEvent(SimulatorFlowEvent.BACK_ON_TRACK_DONE);
+            for (var tick = 0; tick <= 20; tick++)
+                flight.Feed(Frame(tick * .1, startsGrounded ? 0 : (22 - tick) * .1, -1));
+            flight.Feed(Frame(2.1, .1, -1));
+            flight.Feed(Frame(2.2, 0, 0));
+            flight.Coordinator.Stop();
+            Check(flight.Captures.Count(c => !c.IsDiagnosticOnly) == 1,
+                "A sustained flight or established ground roll must end the recovery guard at 10 Hz.");
+        }
+    }
+
+    private static void DepartureRecontacts()
+    {
+        var frames = new List<TelemetrySample>();
+        for (var tick = 0; tick <= 280; tick++)
+        {
+            var height = tick < 10 ? (10 - tick) * .1 : tick < 140 ? 0 : (tick - 139) * .1;
+            var frame = Frame(tick * .1, height, tick < 10 ? -1 : 1);
+            if (tick == 141 || tick == 143) frame.OnGround = true;
+            frames.Add(frame);
+        }
+        var journal = new TelemetryDecisionJournal();
+        var results = TouchdownAnalysis.Analyze(frames, new TouchdownAnalysisOptions { DecisionJournal = journal });
+        Check(results.Count == 1 && results[0].ContactNumber == 1 &&
+            journal.Snapshot().Entries.Any(e => e.Code == "departure_recontacts" && e.Details["excluded"] == 2),
+            "Ascending recontacts changed the preceding landing.");
+        Check(TouchdownAnalysis.Analyze(frames.Skip(10).ToArray()).Count == 0, "A departure alone produced a landing.");
+        Check(TouchdownAnalysis.Analyze(frames.Take(180).ToArray()).Count == 3, "A short airborne tail proved departure.");
+        frames[140].VelocityWorldYFps = -1;
+        Check(TouchdownAnalysis.Analyze(frames).Count == 3, "An actual descending recontact was excluded.");
     }
 
     private static void VersionNineRolloutContinues(bool afterCapture)
@@ -56,7 +132,7 @@ internal static class RolloutGroupingRegressionTests
     // The v8-and-earlier fixtures remove each appended wire-format extension in order.
     internal static byte[] RemoveRolloutTail(byte[] checkpoint)
     {
-        Check(BitConverter.ToInt32(checkpoint, 0) == 0x4143454c,
+        Check(BitConverter.ToInt32(checkpoint, 0) == 0x4243454c,
             "Update the legacy fixture conversion for the coordinator checkpoint version.");
         var flight = new ReplayRecordingRegressionTests.Harness();
         flight.Restore(checkpoint);
@@ -72,6 +148,7 @@ internal static class RolloutGroupingRegressionTests
             writer.Write((int)RecorderTestAccess.Get(coordinator, "_landingContactNumber")!);
             writer.Write(contacts.Count);
             foreach (var contact in contacts) contact.Write(writer);
+            writer.Write((bool)RecorderTestAccess.Get(coordinator, "_awaitingRecoveryFlight")!);
         }
         var prefixLength = checked(checkpoint.Length - (int)stream.Length);
         Check(prefixLength >= sizeof(int) && checkpoint.Skip(prefixLength).SequenceEqual(stream.ToArray()),

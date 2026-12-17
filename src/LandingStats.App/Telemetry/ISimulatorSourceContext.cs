@@ -41,6 +41,13 @@ internal interface ISimulatorCaptureContext
     TelemetryDecisionJournal DecisionJournal { get; }
     double LastSimulationTime { get; }
 }
+// A remote owner needs a durable progress message as soon as the base
+// replies are complete. In-process owners already read the native snapshot.
+internal interface ISceneryProgressObserver
+{
+    void BaseRunwaysReady();
+}
+
 internal interface ISceneryQueryObserver
 {
     long EpisodeId { get; }

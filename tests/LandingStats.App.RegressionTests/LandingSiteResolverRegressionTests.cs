@@ -21,6 +21,81 @@ internal static class LandingSiteResolverRegressionTests
         SnapshotIsOwnedByEpisode();
         RecordedApproachResolvesAtGate();
         IncompleteCandidatesCannotProveUniqueRunway();
+        MeasuredContactConstrainsIntent();
+        OnlyContiguousTouchdownTrackCounts();
+    }
+
+    private static void MeasuredContactConstrainsIntent()
+    {
+        var strip = Runway("TEST", 0);
+        var airports = new[] { Airport("TEST", 0) };
+        var empty = Array.Empty<RunwayFacility>();
+        foreach (var final in new[] { empty, new[] { strip } })
+        foreach (var missingTrack in new[] { true, false })
+        foreach (var beyondEnd in new[] { true, false })
+        {
+            var record = Record(beyondEnd ? 0 : .004);
+            if (beyondEnd) record.TouchdownLongitudeDegrees = .016;
+            if (missingTrack) record.Series.Clear();
+            LandingSiteResolver.Apply(record, new EpisodeFacilitySnapshot(1, new[] { strip }, airports, Approach(),
+                final, airports, final.Length != 0));
+            Assert(record.RunwayGeometry == null && record.Airport == "TEST", "Approach assigned a strip outside its footprint.");
+        }
+
+        var parallel = Runway("TEST", .002);
+        parallel.PrimaryName = "09L";
+        foreach (var order in new[] { new[] { strip, parallel }, new[] { parallel, strip } })
+        {
+            var record = Record(.002);
+            LandingSiteResolver.Apply(record, new EpisodeFacilitySnapshot(2, order, airports, Approach(), empty, airports, false));
+            Assert(record.Runway == "09L", "A measured contact must outrank the projected approach in the preliminary set.");
+        }
+        var ambiguous = new[] { strip, Runway("OTHER", 0) };
+        foreach (var final in new[] { true, false })
+        {
+            var record = Record(0);
+            LandingSiteResolver.Apply(record, new EpisodeFacilitySnapshot(3, final ? new[] { strip } : ambiguous,
+                airports, Approach(), final ? ambiguous : empty, airports, final));
+            Assert(record.RunwayGeometry == null, "A projection resolved ambiguous measured geometry.");
+        }
+        // The second centreline is 28 m away. A touchdown 5 m north of
+        // the first centreline lies on just one 45 m strip. The approach
+        // tracks 10 m south of it and uniquely corroborates that choice.
+        var neighbor = Runway("NEAR", 28.0 / 111195);
+        var approach = Approach();
+        foreach (var sample in approach) sample.LatitudeDegrees = -10.0 / 111195;
+        foreach (var order in new[] { new[] { strip, neighbor }, new[] { neighbor, strip } })
+        {
+            var snapshot = new EpisodeFacilitySnapshot(4, order, airports, approach, order, airports, true);
+            var inside = Record(5.0 / 111195);
+            LandingSiteResolver.Apply(inside, snapshot);
+            Assert(inside.RunwayGeometry?.AirportIdent == "TEST", "A tolerance-only overlap hid a corroborated runway.");
+            var overlap = Record(14.0 / 111195);
+            LandingSiteResolver.Apply(overlap, snapshot);
+            Assert(overlap.RunwayGeometry == null, "Approach intent resolved genuinely overlapping pavement.");
+        }
+        var moved = Record(0);
+        LandingSiteResolver.Apply(moved, Snapshot(strip, Runway("TEST", .002)));
+        Assert(moved.RunwayGeometry == null, "Outdated approach geometry replaced a contradictory final survey.");
+    }
+
+    private static void OnlyContiguousTouchdownTrackCounts()
+    {
+        var strip = Runway("TEST", 0);
+        var record = Record(0);
+        record.Series[0].TimeSeconds = -1.5;
+        record.Series[0].LongitudeDegrees = .01;
+        Assert(RunwayResolver.Select(record, new[] { strip }) != null && RunwayResolver.NameForDirection(record, strip) == "09",
+            "A disconnected lead-in affected measured touchdown direction.");
+        record.Series.RemoveAll(p => p.TimeSeconds >= -.25 && p.TimeSeconds <= 0);
+        Assert(RunwayResolver.Select(record, new[] { strip }) == null, "A gap spanning contact established a heading.");
+        record = Record(0);
+        record.Series.RemoveAll(p => p.TimeSeconds > -1 && p.TimeSeconds < 0 || p.TimeSeconds > 0);
+        Assert(RunwayResolver.Select(record, new[] { strip }) == null, "One isolated touchdown point established a track.");
+        record = Record(0);
+        record.Series[0].TimeSeconds = -1.5;
+        record.Series.RemoveAll(p => p.TimeSeconds >= 0);
+        Assert(RunwayResolver.Select(record, new[] { strip }) == null, "A disconnected prefix proved a track without touchdown.");
     }
 
     private static void FinalContactWinsOverApproach()

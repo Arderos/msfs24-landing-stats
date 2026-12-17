@@ -111,7 +111,11 @@ internal static class RunwayFacilityRegressionTests
         Assert(RunwayResolver.Select(record, new[] { runway }) == null, "A reversing clock must still reject the track.");
         grounded.TimeSeconds = airborne.TimeSeconds;
         record.Series.RemoveRange(1, 2);
-        Assert(RunwayResolver.Select(record, new[] { runway }) == null, "A repeated timestamp cannot bridge a sampling gap.");
+        Assert(RunwayResolver.Select(record, new[] { runway }) == runway &&
+            RunwayResolver.NameForDirection(record, runway) == "27R",
+            "The continuous track from -0.25 to +0.50 must survive an earlier gap and compatible same-time pair.");
+        record.Series.RemoveAt(1); // The next observation after -1 s is now the same-time pair at touchdown.
+        Assert(RunwayResolver.Select(record, new[] { runway }) == null, "A repeated timestamp cannot bridge a gap reaching touchdown.");
 
         var stationary = Record(90);
         foreach (var sample in stationary.Series) sample.LongitudeDegrees = sample.LatitudeDegrees = 0;

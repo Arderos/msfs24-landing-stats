@@ -16,6 +16,7 @@ internal static class SourceObservationIsolationRegressionTests
     {
         Check(Marshal.SizeOf(typeof(SimConnectSource.SourceObservationData)) == 72, "Native optional definition layout differs from its eleven registered variables.");
         using var harness = new Harness();
+        harness.RejectFacilityPacket();
         harness.Poll(); var first = harness.Request; Check(harness.Definitions == 1 && first == 0x60000000, "Observation did not begin in its independent request range.");
         harness.Now = .25; harness.Reply(first, 7); Check(harness.Observations.Last().FreezeMask == 7, "Optional USER flags were not decoded.");
         harness.Poll(); var timedOut = harness.Request;
@@ -56,6 +57,33 @@ internal static class SourceObservationIsolationRegressionTests
             Source.SourceObservationReceived += observation => Observations.Add(observation);
             Source.StatusChanged += (_, args) => { if (args.State == RecorderState.Error) Errors++; };
             Source.GuardReceived += _ => Published++; Source.SampleReceived += _ => Published++;
+        }
+        private readonly TelemetryDecisionJournal _sceneryJournal = new TelemetryDecisionJournal();
+        TelemetryDecisionJournal ISceneryQueryObserver.DecisionJournal => _sceneryJournal;
+        internal void RejectFacilityPacket()
+        {
+            const uint packet = 7585, request = 1073741843;
+            var packets = (Dictionary<uint, uint>)RecorderTestAccess.Get(Source, "_runwayPackets")!;
+            packets[packet] = request;
+            var pending = (Dictionary<uint, RunwayIlsRequest>)RecorderTestAccess.Get(Source, "_ilsRequests")!;
+            pending[request] = new RunwayIlsRequest("ILS", "XX", 10);
+            var operations = (SimConnectOperationJournal)RecorderTestAccess.Get(Source, "_simConnectOperations")!;
+            operations.Remember(packet, "Request ILS facility", true, request);
+            RecorderTestAccess.Call(Source, "OnRecvException", new object[] { _native,
+                new SIMCONNECT_RECV_EXCEPTION { dwException = 3, dwSendID = packet, dwIndex = 7 } });
+            var entries = _sceneryJournal.Snapshot().Entries;
+            var rejection = entries.Single(x => x.Code == "simconnect_request_rejected");
+            Check(rejection.Details["parameter_index"] == 7 && rejection.Details["request_id"] == request &&
+                entries.Single(x => x.Code == "definition_or_ils_sdk_exception").Details["packet_id"] == packet &&
+                !DecisionJournal.Snapshot().Entries.Any(x => x.Code == rejection.Code),
+                "Facility exception details leaked to the active recording.");
+            Check(!pending.ContainsKey(request) && !(bool)RecorderTestAccess.Get(Source, "_runwayBatchFailed")!,
+                "An optional ILS error invalidated base runway geometry.");
+            RecorderTestAccess.Call(Source, "OnRecvException", new object[] { _native,
+                new SIMCONNECT_RECV_EXCEPTION { dwException = 3, dwSendID = packet } });
+            Check(!DecisionJournal.Snapshot().Entries.Any(x => x.Code == rejection.Code) &&
+                _sceneryJournal.Snapshot().Entries.Count(x => x.Code == rejection.Code) == 1,
+                "A retired packet was attributed to another recording.");
         }
         internal void Poll() => RecorderTestAccess.Call(Source, "MaintainSourceObservation");
         internal void Reply(uint request, int mask)

@@ -36,6 +36,7 @@ internal sealed partial class LandingEpisodeCoordinator
     internal bool IsFlightEnded => (_flightBlock & FlightBlock.Ended) != 0;
     private FlightBlock _cancelledFlightBlocks;
     private bool _sdkFlightSeen;
+    private bool _awaitingRecoveryFlight;
     private bool _sdkSuspended;
     private bool _pauseFramesObserved;
     private bool _pauseClockAdvanced;
@@ -103,7 +104,9 @@ internal sealed partial class LandingEpisodeCoordinator
             case SimulatorFlowEvent.TELEPORT_START: BeginFlightBlock(FlightBlock.Teleport, "teleport_started"); break;
             case SimulatorFlowEvent.TELEPORT_DONE: EndFlightBlock(FlightBlock.Teleport, "teleport_finished"); break;
             case SimulatorFlowEvent.BACK_ON_TRACK_START: BeginFlightBlock(FlightBlock.BackOnTrack, "back_on_track_started"); break;
-            case SimulatorFlowEvent.BACK_ON_TRACK_DONE: EndFlightBlock(FlightBlock.BackOnTrack, "back_on_track_finished"); break;
+            case SimulatorFlowEvent.BACK_ON_TRACK_DONE:
+                if (EndFlightBlock(FlightBlock.BackOnTrack, "back_on_track_finished")) _awaitingRecoveryFlight = true;
+                break;
             case SimulatorFlowEvent.SKIP_START: BeginFlightBlock(FlightBlock.Skip, "skip_started"); break;
             case SimulatorFlowEvent.SKIP_DONE: EndFlightBlock(FlightBlock.Skip, "skip_finished"); break;
             case SimulatorFlowEvent.RTC_START: BeginFlightBlock(FlightBlock.Rtc, "rtc_started"); break;
@@ -141,6 +144,7 @@ internal sealed partial class LandingEpisodeCoordinator
         if ((_flightBlock & block) != 0) return;
         if (block != FlightBlock.Replay && block != FlightBlock.Rtc)
         {
+            _awaitingRecoveryFlight = false;
             _replayApproachDiscarded = _requireReplayHandoffHistory = _resumeCaptureBelowGate = false;
         }
         ClearPendingReplayFrames();
@@ -207,6 +211,7 @@ internal sealed partial class LandingEpisodeCoordinator
 
     internal void ResetSdkLifecycle()
     {
+        _awaitingRecoveryFlight = false;
         ResetReplayObservation();
         _replayActive = _externalReplayActive;
         _sdkStateKnown = false;
@@ -276,6 +281,13 @@ internal sealed partial class LandingEpisodeCoordinator
             if (previous != null)
             {
                 var gap = sample.SimulationTimeSeconds - previous.SimulationTimeSeconds;
+                if (gap == 0 && sample.OnGround == previous.OnGround)
+                {
+                    // Still frozen. Keep the pause open until motion actually resumes.
+                    sample.SimulatorState = TelemetrySimulatorState.Paused;
+                    sample.AnalysisTimeSeconds = TimeOf(previous);
+                    return;
+                }
                 var delta = sample.SimulationDeltaSeconds;
                 if (gap >= 0 && IsFinite(delta) && delta > 0)
                 {
@@ -317,12 +329,6 @@ internal sealed partial class LandingEpisodeCoordinator
                 }
                 if (gap == 0)
                 {
-                    if (sample.OnGround == previous.OnGround)
-                    {
-                        sample.SimulatorState = TelemetrySimulatorState.Paused;
-                        sample.AnalysisTimeSeconds = TimeOf(previous);
-                        return; // Frozen duplicate must not replace a genuine contact/G peak.
-                    }
                     _contactContinuity.Reset();
                     sample.FlightSegment = ++_flightSegment;
                     RecordLifecycle("resume_zero_time_transition", "Ground state changed without physical elapsed time; require a fresh airborne witness.");
