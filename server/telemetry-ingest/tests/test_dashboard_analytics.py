@@ -319,7 +319,7 @@ class FlightAnalyticsTests(unittest.TestCase):
         del summary['RunwayGeometry']['SecondaryThresholdOffsetMeters']
         self.assertIsNone(runway_frame(summary))
 
-    def build(self, inactive=False, interrupted=False, source=None, records=None):
+    def build(self, inactive=False, interrupted=False, source=None, records=None, entries=None):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'capture.zip'
             with zipfile.ZipFile(path, 'w') as archive:
@@ -332,7 +332,7 @@ class FlightAnalyticsTests(unittest.TestCase):
                 if source is not None:
                     archive.writestr('source-state.bin', source)
             with CaptureArchive(path, 128 * 1024 * 1024) as archive:
-                return build_analytics(archive, {'records': records or [self.record()]}, [])
+                return build_analytics(archive, {'records': records or [self.record()]}, entries or [])
 
     def build_record(self, record, raw_columns=None, entries=()):
         columns = {'analysis_time_s': [100 + t for t in record['series']['t']],
@@ -484,6 +484,19 @@ class FlightAnalyticsTests(unittest.TestCase):
             with self.subTest(state=invalid):
                 source = b'LSR1' + struct.pack('<i', 4) + self.source_frame() * 2 + invalid + self.source_frame()
                 self.assertEqual([], self.build(source=source))
+
+    def test_aircraft_flight_model_only_accepts_full_freeze_with_client_evidence(self):
+        record = self.record()
+        record['summary']['AircraftTitle'] = 'ToLiss A346 PRO [Preset Pax]'
+        entries = [{'component': 'analysis.source', 'code': 'source_observations',
+                    'details': {'externally_driven_pose': 3, 'aircraft_controlled_pose': 4}}]
+        source = b'LSR1' + struct.pack('<i', 4) + self.source_frame(mask=7) * 4
+        self.assertEqual([], self.build(source=source, records=[record]))
+        built = self.build(source=source, records=[record], entries=entries)
+        self.assertEqual(4, built[0]['meta']['source_checked_frames'])
+        for invalid in (self.source_frame(mask=1), self.source_frame(mask=7, slew=1), self.source_frame(mask=7, sdk=1)):
+            source = b'LSR1' + struct.pack('<i', 4) + self.source_frame(mask=7) * 2 + invalid + self.source_frame()
+            self.assertEqual([], self.build(source=source, records=[record], entries=entries))
 
     def test_stale_missing_and_gap_provenance_stays_unknown(self):
         for unknown in (b'\0', self.source_frame(mask=7, age=1.501), self.source_frame(mask=7, age=-.1), self.source_frame(sdk=1, availability=4)):

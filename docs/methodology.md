@@ -105,8 +105,14 @@ seconds of flight follow. Both altitude and height above ground must increase
 over liftoff and over the following flight. Missing motion, a gap above 150 ms
 or a descent during the contact sequence keeps those contacts eligible.
 
-Fresh source observations of any freeze axis, slew or active SDK replay interrupt
-contact eligibility. After that interruption, two distinct airborne observations
+Fresh source observations of freeze, slew or active SDK replay normally interrupt
+contact eligibility. The ToLiss A340-600 flight model moves the aircraft with
+all three simulator axes frozen. For that aircraft, a fresh full freeze with a
+finite pose and no slew is compatible with live flight. Partial freezes, SDK
+replay and the independent kinematic replay check still apply. The original
+freeze flags remain in the capture.
+
+After an interruption, two distinct airborne observations
 must establish an interval entirely in freshly released physics before a ground
 transition can be accepted. Both endpoints must belong to the same source and
 flight segment, with increasing frame and analysis time. There is no minimum

@@ -18,7 +18,7 @@ public static class ReplayTelemetryDetector
         var assessor = new ReplaySourceAssessor();
         foreach (var sample in samples)
         {
-            var kind = assessor.Observe(sample?.SourceEvidence).Kind;
+            var kind = assessor.ObserveForRecording(sample?.SourceEvidence).Kind;
             if (kind == ReplaySourceKind.ConfirmedSdkReplay || kind == ReplaySourceKind.ExternallyDrivenPose) return true;
         }
         return false;

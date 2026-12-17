@@ -9,15 +9,20 @@ public static class TelemetryContactPhysics
     {
         if (evidence == null) return false;
         if (evidence.SdkReplay == SdkReplayState.Active) return true;
-        return Fresh(evidence) && (evidence.Observation.FreezeMask != 0 || evidence.Observation.Slew != 0);
+        return Fresh(evidence) && (evidence.Observation.Slew != 0 ||
+            (evidence.Observation.FreezeMask != 0 && !evidence.AircraftControlsPose));
     }
 
     public static bool IsFreshReleased(TelemetrySample sample) => IsFreshReleased(sample.SourceEvidence);
 
-    public static bool IsFreshReleased(ReplaySourceEvidence? evidence) => evidence != null &&
-        evidence.SdkReplay != SdkReplayState.Active && Fresh(evidence) &&
-        evidence.Observation.FreezeMask == 0 && evidence.Observation.Slew == 0 &&
-        AnalysisNumericPolicy.IsFinite(evidence.Observation.SimulationTime) &&
+    public static bool IsFreshReleased(ReplaySourceEvidence? evidence) => HasFreshLivePose(evidence) &&
+        AnalysisNumericPolicy.IsFinite(evidence!.Observation.SimulationTime);
+
+    public static bool HasFreshLivePose(ReplaySourceEvidence? evidence) => evidence != null &&
+        (evidence.Observation.FreezeMask == 0 || evidence.AircraftControlsPose) && HasFreshPose(evidence);
+
+    internal static bool HasFreshPose(ReplaySourceEvidence evidence) =>
+        evidence.SdkReplay != SdkReplayState.Active && Fresh(evidence) && evidence.Observation.Slew == 0 &&
         AnalysisNumericPolicy.IsFinite(evidence.Observation.Latitude) &&
         AnalysisNumericPolicy.IsFinite(evidence.Observation.Longitude) &&
         AnalysisNumericPolicy.IsFinite(evidence.Observation.AltitudeFeet) &&

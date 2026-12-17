@@ -65,6 +65,16 @@ public sealed class ReplaySourceEvidence
     public long QpcFrequency { get; }
     public SdkReplayState SdkReplay { get; }
     public ReplaySourceObservation Observation { get; }
+    // Derived from aircraft metadata at recording/analysis boundaries. The
+    // original observation and its serialized representation never change.
+    public bool AircraftControlsPose { get; private set; }
+    internal ReplaySourceEvidence WithAircraftControl(bool enabled)
+    {
+        if (enabled == AircraftControlsPose) return this;
+        var copy = (ReplaySourceEvidence)MemberwiseClone();
+        copy.AircraftControlsPose = enabled;
+        return copy;
+    }
     public double AgeSeconds => (FrameQpc - (double)ObservedQpc) / QpcFrequency;
     public bool SameSource(ReplaySourceEvidence other) => WorkerInstance == other.WorkerInstance && Generation == other.Generation &&
         Connection == other.Connection && QpcFrequency == other.QpcFrequency;

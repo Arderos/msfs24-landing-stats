@@ -6,6 +6,7 @@ All notable changes to MSFS Landing Stats are documented in this file.
 
 ### Fixed
 
+- Normal flights in the ToLiss A340-600 could trigger replay detection and prevent landing recording.
 - A touchdown immediately after a recording ended could disappear from landing history.
 - Brief wheel unloadings late in the rollout could count as a second landing.
 - Aircraft recovery after a crash and brief wheel contacts during takeoff could count as landings.

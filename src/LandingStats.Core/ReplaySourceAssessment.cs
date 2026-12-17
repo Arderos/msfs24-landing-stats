@@ -6,7 +6,7 @@ public enum ReplaySourceKind { Unknown, ConfirmedSdkReplay, ExternallyDrivenPose
 public enum ReplaySourceAssessmentReason
 {
     MissingObservation, SdkReplay, ObservationUnavailable, ObservationStale, ClockDiscontinuity,
-    NonFinitePose, Slew, PartialFreeze, AwaitingMovement, PoseChangedWhileFrozen, KinematicEvidence, NoFreeze,
+    NonFinitePose, Slew, PartialFreeze, AwaitingMovement, PoseChangedWhileFrozen, KinematicEvidence, NoFreeze, AircraftFlightModel,
 }
 public sealed class ReplaySourceAssessment
 {
@@ -25,6 +25,13 @@ public sealed class ReplaySourceAssessor
     public const double MaximumObservationAgeSeconds = 1.5;
     private ReplaySourceEvidence? _previous;
     private bool _external;
+    public ReplaySourceAssessment ObserveForRecording(ReplaySourceEvidence? evidence)
+    {
+        if (evidence?.AircraftControlsPose != true) return Observe(evidence);
+        _previous = null; _external = false;
+        return new ReplaySourceAssessment(ReplaySourceKind.Unknown, ReplaySourceAssessmentReason.AircraftFlightModel);
+    }
+
     public ReplaySourceAssessment Observe(ReplaySourceEvidence? evidence, bool suspiciousKinematics = false)
     {
         ReplaySourceAssessment Unknown(ReplaySourceAssessmentReason reason)

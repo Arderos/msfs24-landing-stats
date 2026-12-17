@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using LandingStats.App.Models;
 using LandingStats.App.Settings;
+using LandingStats.Core;
 
 namespace LandingStats.App.Controls;
 
@@ -59,7 +60,7 @@ internal static class LandingGearSeriesBuilder
             ? Array.Empty<LandingGearSeries>()
             : RecordCache.GetValue(
                 record,
-                value => new CacheEntry(BuildCore(value.ContactPoints, IsKnownToLissA340(value)))).Series;
+                value => new CacheEntry(BuildCore(value.ContactPoints, AircraftSourcePolicy.IsToLissA340(value.AircraftTitle, value.AircraftType)))).Series;
     }
 
     public static IReadOnlyList<LandingGearSeries> Build(IReadOnlyList<LandingContactSeries> contactPoints)
@@ -219,18 +220,6 @@ internal static class LandingGearSeriesBuilder
     {
         return series.Points.Any(point => point.OnGround || Math.Abs(point.CompressionPercent) > 0.001);
     }
-
-    private static bool IsKnownToLissA340(LandingRecord record)
-    {
-        return (ContainsToLiss(record.AircraftTitle) || ContainsToLiss(record.AircraftType)) &&
-               (ContainsA340(record.AircraftTitle) || ContainsA340(record.AircraftType));
-    }
-
-    private static bool ContainsToLiss(string? value) =>
-        value != null && value.IndexOf("ToLiss", StringComparison.OrdinalIgnoreCase) >= 0;
-
-    private static bool ContainsA340(string? value) =>
-        value != null && value.IndexOf("A34", StringComparison.OrdinalIgnoreCase) >= 0;
 
     private static double FirstContact(LandingContactSeries series) => series.Points
         .Where(point => point.OnGround)

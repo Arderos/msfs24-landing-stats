@@ -236,13 +236,13 @@ internal sealed class TelemetryGroundDeparture
         writer.Write(_departureFixedRejection); WriteBoundary(writer, _departureBoundary);
     }
 
-    public void RestoreRevisionCheckpoint(BinaryReader reader)
+    public void RestoreRevisionCheckpoint(BinaryReader reader, AircraftSourcePolicy policy)
     {
         _replacedBeforeRevision = ReadBoolean(reader);
         _revisionHistory = ReadFrame(reader); _revisionPrevious = ReadFrame(reader);
-        _groundBoundary = ReadBoundary(reader);
+        _groundBoundary = ReadBoundary(reader, policy);
         _departureHistory = ReadFrame(reader); _departurePrevious = ReadFrame(reader); _departureFrame = ReadFrame(reader);
-        _departureFixedRejection = ReadBoolean(reader); _departureBoundary = ReadBoundary(reader);
+        _departureFixedRejection = ReadBoolean(reader); _departureBoundary = ReadBoundary(reader, policy);
         if ((_revisionPrevious != null && (_last == null || (_revisionPrevious.Time > _last.Time &&
                 !SameTime(_revisionPrevious.Time, _last.Time)) ||
                 _revisionPrevious.Segment != _last.Segment)) ||
@@ -275,13 +275,13 @@ internal sealed class TelemetryGroundDeparture
         if (boundary.Source != null) ReplaySourceEvidenceCodec.Write(writer, boundary.Source);
     }
 
-    private static RevisionBoundary? ReadBoundary(BinaryReader reader)
+    private static RevisionBoundary? ReadBoundary(BinaryReader reader, AircraftSourcePolicy policy)
     {
         if (!ReadBoolean(reader)) return null;
         var state = (TelemetrySimulatorState)reader.ReadInt32();
         if (state != TelemetrySimulatorState.Legacy && state != TelemetrySimulatorState.Running)
             throw new InvalidDataException("Invalid departure revision simulator state.");
-        return new RevisionBoundary(state, ReadBoolean(reader) ? ReplaySourceEvidenceCodec.Read(reader) : null);
+        return new RevisionBoundary(state, ReadBoolean(reader) ? policy.Apply(ReplaySourceEvidenceCodec.Read(reader)) : null);
     }
 
     private static void WriteFrame(BinaryWriter writer, GroundFrame? frame)

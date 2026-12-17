@@ -39,7 +39,7 @@ public sealed class TelemetryContactContinuity
             _blockedSource = sample.SourceEvidence;
             Reset();
             RejectionCode = "source_controlled_contact_rejected";
-            RejectionReason = "Frozen, slewing or SDK replay physics cannot establish an airborne witness or touchdown.";
+            RejectionReason = "A blocking freeze, slew or SDK replay cannot establish an airborne witness or touchdown.";
             return false;
         }
         if (sample.SimulatorState == TelemetrySimulatorState.Paused) return false;
@@ -131,7 +131,8 @@ public sealed class TelemetryContactContinuity
     public void WritePauseCheckpoint(BinaryWriter writer) => _pauseContinuity.WriteCheckpoint(writer);
     public void RestorePauseCheckpoint(BinaryReader reader) => _pauseContinuity.RestoreCheckpoint(reader);
     public void WriteGroundRevisionCheckpoint(BinaryWriter writer) => _groundDeparture.WriteRevisionCheckpoint(writer);
-    public void RestoreGroundRevisionCheckpoint(BinaryReader reader) => _groundDeparture.RestoreRevisionCheckpoint(reader);
+    public void RestoreGroundRevisionCheckpoint(BinaryReader reader, AircraftSourcePolicy policy = default) =>
+        _groundDeparture.RestoreRevisionCheckpoint(reader, policy);
     public void WriteCumulativeCheckpoint(BinaryWriter writer) => _groundDeparture.WriteCumulativeCheckpoint(writer);
     public void RestoreCumulativeCheckpoint(BinaryReader reader) => _groundDeparture.RestoreCumulativeCheckpoint(reader);
     public void RestoreGroundCheckpoint(BinaryReader reader)
@@ -155,11 +156,11 @@ public sealed class TelemetryContactContinuity
         }
     }
 
-    public void RestoreSourceCheckpoint(BinaryReader reader)
+    public void RestoreSourceCheckpoint(BinaryReader reader, AircraftSourcePolicy policy = default)
     {
         _requiresReleasedInterval = ReadBoolean(reader);
         _blockedSource = ReadBoolean(reader) ? ReplaySourceEvidenceCodec.Read(reader) : null;
-        _releasedAirSource = ReadBoolean(reader) ? ReplaySourceEvidenceCodec.Read(reader) : null;
+        _releasedAirSource = ReadBoolean(reader) ? policy.Apply(ReplaySourceEvidenceCodec.Read(reader)) : null;
         _releasedAirTime = _releasedAirSource != null ? reader.ReadDouble() : double.NaN;
         _releasedAirSegment = _releasedAirSource != null ? reader.ReadInt64() : 0;
         if (_requiresReleasedInterval != (_blockedSource != null) || (_requiresReleasedInterval && _airborne) ||
