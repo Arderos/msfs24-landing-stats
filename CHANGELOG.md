@@ -4,22 +4,21 @@ All notable changes to MSFS Landing Stats are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-17
+
 ### Fixed
 
-- Normal flights in the ToLiss A340-600 could trigger replay detection and prevent landing recording.
-- A touchdown immediately after a recording ended could disappear from landing history.
-- Brief wheel unloadings late in the rollout could count as a second landing.
-- Aircraft recovery after a crash and brief wheel contacts during takeoff could count as landings.
-- Surface-relative closure could be missing when the main gear loaded just before the simulator reported ground contact.
-- An approach runway could be assigned to a touchdown outside the strip.
-- Runway identification could fail when airborne and grounded frames shared a timestamp or a tracking gap preceded an otherwise continuous touchdown.
-- An interrupted scenery lookup or the start of another recording could leave a landing without its runway despite available geometry.
-- Conflicting approach guidance could remove all runway markings from 3D replay.
-- Repeated frozen frames after a pause could crowd analysis decisions out of the recording log.
-- A late scenery request error could appear in the next landing's diagnostics.
-- Dashboard reindexing repeatedly read large cached reports and paused while work remained queued. Valid summaries and flight analytics are now reused independently when only one component needs updating.
-- Background archive indexing left spare CPU capacity unused during rebuilds. It now uses idle CPU with lower scheduling priority than telemetry ingestion.
-- Dashboard indexing could restart repeatedly after exhausting its memory allocation. Intermediate archive data is released earlier, and the dashboard has more memory available for active calculations.
+- Normal flights in the ToLiss A340-600 could trigger replay detection and prevent landings from being recorded.
+- A touchdown at the start of a new recording could be missing from landing history.
+- Brief bounces late in the rollout could count as a separate landing.
+- Recovery after a crash and brief wheel contacts during takeoff could register as landings.
+- Surface-relative closure could be missing when the main gear took the aircraft's weight just before the simulator reported ground contact.
+- A touchdown outside the runway could be assigned to the approach runway.
+- A tracking gap or identical timestamps for airborne and ground samples could prevent runway identification.
+- An interrupted scenery lookup or the start of another recording could leave a landing without its runway.
+- Conflicting approach guidance could hide runway markings in 3D replay.
+- Repeated frames after a pause could crowd diagnostic details out of the recording log. Delayed scenery errors could appear in the next landing's log.
+- Dashboard indexing could slow down or restart repeatedly when rebuilding large archives.
 
 ## [1.0.1] - 2026-11-15
 
