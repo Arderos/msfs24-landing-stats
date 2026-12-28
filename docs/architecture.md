@@ -226,6 +226,18 @@ while required landing inputs and facilities still recover. Recovery continues
 to use the session's retained engine; updating the application does not rewrite
 old engines or their analysis provenance.
 
+Episode manifests count analysis deadlines across restarts. After five deadlines,
+the runtime suspends that episode and allows one recovery attempt on each later
+start. Saving history resets the counter for report generation. A deadline alone
+never discards inputs or creates a terminal failure. Older manifests supply a
+bounded estimate from the failure count only when the last failure was cancellation.
+
+When a final report times out after history was saved, an updated worker can
+finish it from the verified inputs, analysis and final scenery. The manifest
+and report record that worker separately in `ReportEngine`. The original
+`Engine` still identifies the analysis. Recovery adopts an already published
+report before selecting a worker, preserving its original bytes and provenance.
+
 Invalidated elevator events use the source's finite zero placeholders alongside
 `Valid=false` before entering RAW, checkpoints or landing episodes. The receiver
 also accepts older clients' NaN age only when that validity flag is false. It

@@ -94,7 +94,9 @@ internal sealed class RetainedAnalysisExecutor
             }
             catch (LegacyGeometryProtocolException) { _legacyGeometryEngines.Add(current.Engine); }
         }
-        return await RunWorkerAsync(current.Engine, current.Id, _store.Root, finalReport ? AnalysisOperation.FinalizeReport : AnalysisOperation.Analyze, path =>
+        if (finalReport && _store.PrepareReport(current, repository!, repositoryGate!) is ProcessedEpisode published) return published;
+        var engine = current.EngineFor(finalReport);
+        return await RunWorkerAsync(engine, current.Id, _store.Root, finalReport ? AnalysisOperation.FinalizeReport : AnalysisOperation.Analyze, path =>
         {
             var analysis = EpisodeTransactionStore.ReadWorkerAnalysis(current, path, finalReport);
             return finalReport ? _store.CommitReport(current, analysis, repository!, repositoryGate!) : _store.CommitAnalysis(current, analysis, current.Engine);

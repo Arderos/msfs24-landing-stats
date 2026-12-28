@@ -36,6 +36,7 @@ internal sealed class EpisodeAnalysisData
     [DataMember(Order = 8)] public DecisionPersistenceData Decisions { get; set; } = new DecisionPersistenceData();
     [DataMember(Order = 9)] public string FacilityHash { get; set; } = "";
     [DataMember(Order = 10, EmitDefaultValue = false)] public string GeometryHash { get; set; } = "";
+    [DataMember(Order = 11, EmitDefaultValue = false)] public string? ReportEngine { get; set; }
 }
 
 /// <summary>Single-owner per-episode transactions. Every marker follows publication of its immutable data.</summary>
@@ -45,6 +46,7 @@ internal sealed partial class EpisodeTransactionStore
     private object Gate(Guid id) => _gates.GetOrAdd(id, _ => new object());
     private const int InputMagic = 0x31495045; // EPI1
     internal const int MaximumManifestBytes = 32768;
+    internal const int MaximumDeadlines = 5;
     private const int MaximumMetadataBytes = 8 * 1024 * 1024;
     private const int MaximumFrames = 65536;
     private const long MaximumAnalysisBytes = 256L * 1024 * 1024;
@@ -93,6 +95,9 @@ internal sealed partial class EpisodeTransactionStore
         var value = DurableFile.ReadJson<EpisodeWorkManifest>(PathFor(id, "manifest.json"), MaximumManifestBytes);
         if (value.Version != 2 || value.Id != id || value.ArchiveId == Guid.Empty || !ValidHash(value.Engine) ||
             !Enum.IsDefined(typeof(EpisodeWorkStage), value.Stage) || value.PolicyRevision < 0 || value.FailureCount < 0 ||
+            value.DeadlineCount < 0 || value.DeadlineCount > MaximumDeadlines ||
+            (value.ReportEngine != null && (!ValidHash(value.ReportEngine) || value.Stage < EpisodeWorkStage.HistorySaved ||
+                !ValidHash(value.FacilityHash) || value.Stage == EpisodeWorkStage.HistorySaved && !(value.DeadlineCount > 0))) ||
             (value.Stage >= EpisodeWorkStage.InputsCommitted && !ValidHash(value.InputHash)) ||
             (value.Stage >= EpisodeWorkStage.Analysed && !ValidHash(value.AnalysisHash)) ||
             (!string.IsNullOrEmpty(value.FacilityHash) && !ValidHash(value.FacilityHash)) ||
@@ -102,6 +107,14 @@ internal sealed partial class EpisodeTransactionStore
                 (string.IsNullOrEmpty(value.ArchiveSkipReason) ? !ValidHash(value.ArchiveHash) || string.IsNullOrEmpty(value.ArchivePath) :
                     !string.IsNullOrEmpty(value.ArchivePath) || !string.IsNullOrEmpty(value.ArchiveHash))))
             throw new InvalidDataException("Invalid episode manifest; original files retained.");
+        if (!value.DeadlineCount.HasValue)
+        {
+            // Legacy manifests only identify the last exception. Never infer
+            // a deadline from the lifetime failure count alone.
+            var cancelled = value.LastFailure?.StartsWith(nameof(OperationCanceledException) + ":", StringComparison.Ordinal) == true ||
+                value.LastFailure?.StartsWith(nameof(System.Threading.Tasks.TaskCanceledException) + ":", StringComparison.Ordinal) == true;
+            value.DeadlineCount = cancelled ? Math.Min(MaximumDeadlines, value.FailureCount) : 0;
+        }
         return value;
     }
 
@@ -226,7 +239,7 @@ internal sealed partial class EpisodeTransactionStore
         if (data.Version != 1 || data.Id != manifest.Id || data.Engine != manifest.Engine || data.InputHash != manifest.InputHash ||
             (data.GeometryHash ?? "") != (manifest.GeometryHash ?? "") ||
             data.Records == null || data.Records.Length > MaximumFrames || data.Airports == null || data.Airports.Length > 65536 || data.Decisions == null ||
-            (report && data.FacilityHash != manifest.FacilityHash))
+            (report && (data.FacilityHash != manifest.FacilityHash || data.ReportEngine != manifest.ReportEngine)))
             throw new InvalidDataException("Invalid committed analysis.");
         var decisions = data.Decisions.Restore().Snapshot();
         return data.ReplayLike ? ProcessedEpisode.Replay(decisions) :
@@ -259,7 +272,7 @@ internal sealed partial class EpisodeTransactionStore
         using (repository.BeginBatch())
             foreach (var record in result.Records)
                 if (repository.SaveRecovered(record)) visible.Add(record);
-        if (manifest.Stage == EpisodeWorkStage.Analysed) { manifest.Stage = EpisodeWorkStage.HistorySaved; Save(manifest); }
+        if (manifest.Stage == EpisodeWorkStage.Analysed) { manifest.Stage = EpisodeWorkStage.HistorySaved; manifest.DeadlineCount = 0; Save(manifest); }
         return result.ReplayLike ? result : ProcessedEpisode.Completed(result.AirportFacilities, visible, result.Decisions!);
     }
 
@@ -285,15 +298,21 @@ internal sealed partial class EpisodeTransactionStore
     public void Complete(EpisodeWorkManifest manifest)
     {
         using var change = Acquire(manifest); RequireStage(manifest, EpisodeWorkStage.OutboxEnqueued);
-        manifest.Stage = EpisodeWorkStage.Completed; manifest.LastFailure = ""; Save(manifest);
+        manifest.Stage = EpisodeWorkStage.Completed; manifest.LastFailure = ""; manifest.DeadlineCount = 0; Save(manifest);
         try { ArchiveCompleted(manifest.Id); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
-    public void RecordFailure(EpisodeWorkManifest manifest, Exception error)
+    public void RecordFailure(EpisodeWorkManifest manifest, Exception error, int? deadlineCount = null)
     {
+        var attemptedStage = manifest.Stage;
         using var change = Acquire(manifest);
         manifest.LastFailure = error.GetType().Name + ": " + error.Message;
         if (manifest.LastFailure.Length > 2048) manifest.LastFailure = manifest.LastFailure.Substring(0, 2048);
         if (manifest.FailureCount < int.MaxValue) manifest.FailureCount++;
+        // Saving history during this attempt starts a separate report budget.
+        // Otherwise preserve deadlines accumulated while storage was unavailable.
+        if (deadlineCount.HasValue)
+            manifest.DeadlineCount = attemptedStage < EpisodeWorkStage.HistorySaved && manifest.Stage == EpisodeWorkStage.HistorySaved
+                ? 1 : deadlineCount.Value;
         Save(manifest);
     }
     public void Fail(Guid id, Exception error, bool terminal)
@@ -315,10 +334,11 @@ internal sealed partial class EpisodeTransactionStore
         }
     }
     public bool HasFailed(Guid id) => File.Exists(PathFor(id, "failure.json"));
-    public void RequireEngine(EpisodeWorkManifest manifest)
+    public void RequireEngine(EpisodeWorkManifest manifest, bool finalReport = false)
     {
-        if (!string.Equals(Engine, manifest.Engine, StringComparison.Ordinal))
-            throw new InvalidOperationException("This pending episode requires its retained processing engine " + manifest.Engine + ".");
+        var required = manifest.EngineFor(finalReport);
+        if (!string.Equals(Engine, required, StringComparison.Ordinal))
+            throw new InvalidOperationException("This pending episode requires its retained processing engine " + required + ".");
     }
     private static void RequireStage(EpisodeWorkManifest manifest, EpisodeWorkStage expected)
     { if (manifest.Stage != expected) throw new InvalidOperationException("Invalid episode stage transition."); }

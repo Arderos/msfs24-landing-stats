@@ -1,7 +1,7 @@
 namespace LandingStats.Core;
 
 /// <summary>Existing pose-comparison resolution, shared by source and motion evidence.</summary>
-internal static class TelemetryPoseResolution
+public static class TelemetryPoseResolution
 {
     // These are analysis tolerances for comparing simulator observations, not
     // double roundoff or a claim about the sensor's absolute accuracy.
@@ -12,6 +12,6 @@ internal static class TelemetryPoseResolution
 
     // Both coordinate components may differ within their comparison resolution.
     // The equatorial diagonal bounds that unresolved distance at every latitude.
-    internal static readonly double HorizontalMeters = GeoDistance.GreatCircleNauticalMiles(
+    public static double HorizontalMeters { get; } = GeoDistance.GreatCircleNauticalMiles(
         0, 0, CoordinateDegrees, CoordinateDegrees) * 1852;
 }

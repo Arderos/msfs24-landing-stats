@@ -27,6 +27,10 @@ internal sealed class EpisodeWorkManifest
     [DataMember(Order = 17)] public string ReportHash { get; set; } = "";
     [DataMember(Order = 18)] public bool IsFailed { get; set; }
     [DataMember(Order = 19, EmitDefaultValue = false)] public string GeometryHash { get; set; } = "";
+    [DataMember(Order = 20, EmitDefaultValue = false)] public int? DeadlineCount { get; set; } = 0;
+    [DataMember(Order = 21, EmitDefaultValue = false)] public string? ReportEngine { get; set; }
+
+    public string EngineFor(bool finalReport) => finalReport ? ReportEngine ?? Engine : Engine;
 
     public void CopyFrom(EpisodeWorkManifest value)
     {
@@ -37,5 +41,6 @@ internal sealed class EpisodeWorkManifest
         LastFailure = value.LastFailure; FailureCount = value.FailureCount; FacilityHash = value.FacilityHash; ReportHash = value.ReportHash;
         IsFailed = value.IsFailed;
         GeometryHash = value.GeometryHash;
+        DeadlineCount = value.DeadlineCount; ReportEngine = value.ReportEngine;
     }
 }

@@ -14,6 +14,10 @@ internal sealed class TouchdownClosureEstimate
     public double PitchFpm { get; set; }
 
     public int FitPointCount { get; set; }
+
+    public int RefitCount { get; set; }
+
+    public double? PrecontactSensitivityFpm { get; set; }
 }
 
 internal static class TouchdownClosureReconstruction
@@ -31,6 +35,7 @@ internal static class TouchdownClosureReconstruction
     internal const double MultiBogieTelemetryUncertaintyFpm = 50.0;
 
     private const double FitWindowSeconds = 0.250;
+    private const int MinimumFitPoints = 5;
     private const double EvaluationOffsetSeconds = -0.075;
     private const double TimeToleranceSeconds = 0.000000001;
 
@@ -87,7 +92,7 @@ internal static class TouchdownClosureReconstruction
         // or a single irregular frame. The frozen reconstruction therefore needs
         // at least five distinct pre-contact samples and has no linear fallback.
         var distinctTimes = CountDistinctTimes(samples, indices);
-        if (indices.Count < 5 || distinctTimes < 5)
+        if (distinctTimes < MinimumFitPoints)
         {
             decision = distinctTimes < 0 ? "nonmonotonic_precontact_time" : "insufficient_distinct_precontact_samples";
             return false;
@@ -107,6 +112,45 @@ internal static class TouchdownClosureReconstruction
         }
 
         var filteredGround = GroundAltitudeFilters.ForClosure(samples);
+        if (!TryFit(samples, indices, filteredGround, estimatedContactTime, longitudinalArmFeet, out estimate, out decision))
+            return false;
+
+        // Keep the measured support, contact time, arm and ground repairs fixed.
+        // Only interior omissions preserve both the interpolation bracket and
+        // the last unloaded frame. A failed trial never vetoes the full fit.
+        if (indices.Count <= MinimumFitPoints) return true;
+        var maximumShift = 0.0;
+        for (var omit = 1; omit < indices.Count - 1; omit++)
+        {
+            var gap = TouchdownAnalysis.TimeOf(samples[indices[omit + 1]]) -
+                      TouchdownAnalysis.TimeOf(samples[indices[omit - 1]]);
+            if (gap > AnalysisNumericPolicy.MaximumMotionGapSeconds + TimeToleranceSeconds) continue;
+
+            var subset = new List<int>(indices);
+            subset.RemoveAt(omit);
+            if (CountDistinctTimes(samples, subset) < MinimumFitPoints ||
+                !TryFit(samples, subset, filteredGround, estimatedContactTime, longitudinalArmFeet, out var trial, out _))
+                continue;
+
+            var shift = Math.Abs(trial.ClosureFpm - estimate.ClosureFpm);
+            if (!IsFinite(shift)) continue;
+            estimate.RefitCount++;
+            maximumShift = Math.Max(maximumShift, shift);
+        }
+        if (estimate.RefitCount > 0) estimate.PrecontactSensitivityFpm = maximumShift;
+        return true;
+    }
+
+    private static bool TryFit(
+        IReadOnlyList<TelemetrySample> samples,
+        IReadOnlyList<int> indices,
+        IReadOnlyList<double> filteredGround,
+        double estimatedContactTime,
+        double longitudinalArmFeet,
+        out TouchdownClosureEstimate estimate,
+        out string decision)
+    {
+        estimate = new TouchdownClosureEstimate();
         if (!TryQuadraticFit(samples, indices, estimatedContactTime, sample => sample.VelocityWorldYFps, null, out var velocity) ||
             !TryQuadraticFit(samples, indices, estimatedContactTime, null, filteredGround, out var ground) ||
             !TryQuadraticFit(samples, indices, estimatedContactTime, sample => sample.RotationVelocityBodyXRadiansPerSecond, null, out var pitchRate) ||
@@ -136,14 +180,11 @@ internal static class TouchdownClosureReconstruction
             return false;
         }
 
-        estimate = new TouchdownClosureEstimate
-        {
-            ClosureFpm = closureFpm,
-            InertialFpm = inertialFpm,
-            TerrainFpm = terrainFpm,
-            PitchFpm = pitchFpm,
-            FitPointCount = indices.Count,
-        };
+        estimate.ClosureFpm = closureFpm;
+        estimate.InertialFpm = inertialFpm;
+        estimate.TerrainFpm = terrainFpm;
+        estimate.PitchFpm = pitchFpm;
+        estimate.FitPointCount = indices.Count;
         decision = "quadratic_fit_accepted";
         return true;
     }

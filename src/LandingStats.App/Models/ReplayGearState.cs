@@ -17,9 +17,14 @@ internal sealed class ReplayGearState
             var points = new List<Point3D>();
             foreach (var direction in new[] { -1, 1 })
                 points.AddRange(ReplayTyreGeometry.Points(hub + new Vector3D(direction * (nose ? .23 : .40), 0, 0), nose ? .38 : .54, nose ? .18 : .28));
-            TyrePoints = points.AsReadOnly();
+            // Preserve the renderer's vertex order. Clearance queries visit
+            // likely contact points first to tighten the height bound early.
+            TyrePoints = Array.AsReadOnly(points.ToArray());
+            points.Sort((a, b) => a.Y.CompareTo(b.Y));
+            ClearancePoints = points.AsReadOnly();
         }
         internal IReadOnlyList<Point3D> TyrePoints { get; }
+        internal IReadOnlyList<Point3D> ClearancePoints { get; }
         internal double Extension { get; private set; }
         internal void SetExtension(double value)
         {

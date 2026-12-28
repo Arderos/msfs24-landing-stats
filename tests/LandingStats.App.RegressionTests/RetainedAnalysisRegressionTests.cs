@@ -56,15 +56,102 @@ internal static class RetainedAnalysisRegressionTests
             await Task.Delay(TimeSpan.FromSeconds(17)); owner.Wake(); await Task.Delay(TimeSpan.FromSeconds(2));
             Check(failures == 5, "Exhausted analysis restarted after its ordinary backoff or an unrelated wake.");
             await generation.StopAsync(TimeSpan.FromSeconds(10));
+
+            store = new EpisodeTransactionStore(store.Root, engine.Identity);
+            Check(store.Read(initial.Id).DeadlineCount == 5, "Deadline budget was lost on reopening the episode store.");
+            var hung = new RetainedAnalysisExecutor(engines, scratch, store, Guid.NewGuid(), clock, _ => "hang");
+            var retry = new EpisodeRuntimeOwner(store, new EpisodeWorkCoordinator(store, null, repository, gate, hung),
+                archives, outbox, _ => { }, TimeSpan.FromSeconds(1));
+            var firstFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            retry.Failed += (id, message) => { if (id == initial.Id) firstFailure.TrySetResult(message); };
+            using (var probe = new ManagedComponentGeneration(1, retry.RunAsync))
+            {
+                await probe.StartAsync(CancellationToken.None);
+                try
+                {
+                    await Deadline(firstFailure.Task, "No recovery attempt after restart.");
+                    Check((await firstFailure.Task).Contains("inputs retained") && store.Read(initial.Id).FailureCount == 6 &&
+                        !store.HasFailed(initial.Id) && !store.Read(initial.Id).IsFailed,
+                        "A failed recovery probe granted a fresh retry budget or made the episode terminal.");
+                }
+                finally { await probe.StopAsync(TimeSpan.FromSeconds(10)); }
+            }
             var recovery = new RetainedAnalysisExecutor(engines, scratch, store, Guid.NewGuid(), clock);
             var restarted = new EpisodeRuntimeOwner(store, new EpisodeWorkCoordinator(store, null, repository, gate, recovery), archives, outbox, _ => { });
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             await restarted.AdvanceAsync(initial.Id, timeout.Token);
-            Check(store.Read(initial.Id).Stage == EpisodeWorkStage.Completed && !store.HasFailed(initial.Id) && store.Read(initial.Id).InputHash == initial.InputHash,
+            Check(store.Read(initial.Id).Stage == EpisodeWorkStage.Completed && store.Read(initial.Id).DeadlineCount == 0 &&
+                !store.HasFailed(initial.Id) && store.Read(initial.Id).InputHash == initial.InputHash,
                 "The next runtime could not resume the suspended immutable episode.");
             completed = true;
         }
         finally { await generation.StopAsync(TimeSpan.FromSeconds(10)); if (completed) Directory.Delete(root, true); }
+    }).GetAwaiter().GetResult();
+
+    public static void LegacyReportRecovery() => Task.Run(async () =>
+    {
+        using var fixture = new ReportPipelineFixture();
+        var engines = Path.Combine(fixture.Root, "engines");
+        var current = ProcessingEngineLease.Capture(engines, AppDomain.CurrentDomain.BaseDirectory);
+        var episode = new LandingEpisodeEventArgs(1, new[] { new TelemetrySample { SimulationTimeSeconds = 1, MotionSimulation = true } },
+            "fixture", "Hover", "T", "M", Array.Empty<AirportFacility>(), Array.Empty<string>(), persistentId: Guid.NewGuid());
+        var records = Enumerable.Range(1, 3).Select(number =>
+        {
+            var record = new LandingRecord { ContactNumber = number, ContactCount = 3,
+                RecordingEpisodeId = episode.PersistentId.ToString("N"), EstimatedContactTimeSeconds = number };
+            for (var i = 0; i < 300; i++)
+                record.Series.Add(new LandingSeriesPoint
+                {
+                    TimeSeconds = i / 30d - number, LatitudeDegrees = 42 + Math.Sin(i) * 8e-9,
+                    LongitudeDegrees = 23 + Math.Cos(i) * 8e-9, HeadingTrueDegrees = 0,
+                    PlaneAltitudeFeet = 1010, GroundAltitudeFeet = 1000, OnGround = i >= 30 && i % 30 < 20,
+                    RawControllerYAxisValid = Array.Empty<bool>(), RawControllerYAxisPercent = Array.Empty<double>(),
+                    RawControllerYAxisAgeSeconds = Array.Empty<double>()
+                });
+            return record;
+        }).ToArray();
+        var saved = fixture.Accept(episode, ProcessedEpisode.Completed(Array.Empty<AirportFacility>(), records, new TelemetryDecisionJournal().Snapshot()));
+        fixture.Finalize(episode);
+        fixture.Store.SaveHistory(saved, fixture.Repository, fixture.RepositoryGate);
+        var directory = Path.Combine(fixture.Store.Root, saved.Id.ToString("N"));
+        var path = Path.Combine(directory, "manifest.json");
+        // Old manifests have no structured deadline counter. Storage failures
+        // alone must not change the pinned engine or consume the deadline budget.
+        saved.DeadlineCount = null; saved.FailureCount = 10; saved.LastFailure = "IOException: disk full";
+        DurableFile.WriteJson(path, saved);
+        var store = new EpisodeTransactionStore(fixture.Store.Root, current.Identity);
+        var unrelated = store.Read(saved.Id);
+        Check(store.PrepareReport(unrelated, fixture.Repository, fixture.RepositoryGate) == null &&
+            unrelated.ReportEngine == null && unrelated.DeadlineCount == 0, "Storage failures were treated as analysis deadlines.");
+        saved.LastFailure = "TaskCanceledException: legacy deadline";
+        DurableFile.WriteJson(path, saved);
+        var pending = store.Read(saved.Id);
+        Check(pending.DeadlineCount == 5, "A legacy deadline reset the exhausted budget.");
+        var clock = new RuntimeClockEpoch(Guid.NewGuid(), Stopwatch.GetTimestamp(), Stopwatch.Frequency);
+        var executor = new RetainedAnalysisExecutor(engines, Path.Combine(fixture.Root, "jobs"), store, Guid.NewGuid(), clock);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var report = await executor.FinalizeReportAsync(pending, fixture.Repository, fixture.RepositoryGate, deadline.Token);
+        var final = store.Read(saved.Id);
+        var summaries = report.Decisions!.Entries.Where(e => e.Code == "contact_summary").ToArray();
+        Check(final.Stage == EpisodeWorkStage.ReportReady && final.Engine == saved.Engine && final.ReportEngine == current.Identity &&
+            final.DeadlineCount == 0 && summaries.Length == records.Length &&
+            summaries.All(e => e.Details["gear_registered"] == 1 && e.Details["failed"] == 0) &&
+            report.Decisions.Entries.Any(e => e.Code == "surface_created" && e.Details["terrain_triangles"] == 0),
+            "Updated report engine did not finish replay diagnostics for the legacy contacts.");
+        Check(final.InputHash == saved.InputHash && final.AnalysisHash == saved.AnalysisHash && final.FacilityHash == saved.FacilityHash &&
+            store.ReadAnalysis(final).Records.Select(r => r.Id).SequenceEqual(records.Select(r => r.Id)) &&
+            fixture.Repository.LoadAll().Count == records.Length, "Recovering a report changed analysis or duplicated history.");
+
+        // Crash after publishing the report, then start yet another version.
+        // Published bytes must be adopted without launching a different worker.
+        final.Stage = EpisodeWorkStage.HistorySaved; final.DeadlineCount = 5;
+        var published = final.ReportHash; final.ReportHash = "";
+        DurableFile.WriteJson(path, final);
+        var updated = new EpisodeTransactionStore(store.Root, new string('b', 64));
+        var orphan = updated.Read(final.Id);
+        Check(updated.PrepareReport(orphan, fixture.Repository, fixture.RepositoryGate) != null &&
+            orphan.ReportHash == published && orphan.ReportEngine == current.Identity && orphan.Stage == EpisodeWorkStage.ReportReady,
+            "Recovery reassigned an already published report.");
     }).GetAwaiter().GetResult();
 
     public static void RunAll() => Task.Run(Run).GetAwaiter().GetResult();

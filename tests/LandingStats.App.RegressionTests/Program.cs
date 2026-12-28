@@ -125,6 +125,7 @@ internal static class Program
         Run("round2 graceful source stop drains final frames and acknowledges exit", RuntimeSourceDispatchRegressionTests.GracefulStopDrainsFinalSourceBurst);
         Run("round2 reconstruction uses independent instants through refits and kinematic checks", ContactPointGeometryRegressionTests.IndependentInstantsAcrossReconstructionPaths);
         Run("followup repeated analysis timeouts suspend recoverable work", RetainedAnalysisRegressionTests.RepeatedTimeoutsSuspendRecoverableEpisode);
+        Run("analysis timeouts recover legacy replay reports without replacing history", RetainedAnalysisRegressionTests.LegacyReportRecovery);
         Run("followup simultaneous contact preserves reconstructed closure", ContactPointGeometryRegressionTests.SimultaneousContactAndNumericRevisions);
         Run("followup nonfinite source clocks preserve live episode", CoordinatorOwnershipRegressionTests.NonfiniteClockCannotRetireLiveEpisode);
         Run("external applications survive retirement while worker descendants remain owned", ExternalApplicationRegressionTests.RunAll);
@@ -353,6 +354,7 @@ internal static class Program
         Run("replay overlays preserve controls, chart gaps and localization", ReplayOverlayRegressionTests.RunAll);
         Run("replay wind rose preserves world directions, gaps and cached materials", ReplayWindRegressionTests.RunAll);
         Run("replay surface footprint finds exact terrain and pavement maxima", ReplaySurfaceFootprintRegressionTests.RunAll);
+        Run("replay terrain separates hover noise, drift and recording gaps", LandingReplaySurfaceRegressionTests.HoverAndDrift);
         Run("legacy Controls and 3D tabs follow recorded data and preserve selection", ReplayTabRegressionTests.RunAll);
         Run("3D replay pose, projection, gaps and legacy guards", LandingReplayRegressionTests.RunAll);
         Run("3D aircraft immutable geometry, silhouette and outward normals", ReplayAircraftModelRegressionTests.RunAll);
@@ -387,6 +389,7 @@ internal static class Program
         Run("columnar v7 is smaller than the object layout", ColumnarV7IsSmallerThanObjectLayout);
         Run("stored controller columns retain only live sources", StoredControllerColumnsAreCompact);
         Run("closure reconstruction keeps the raw latch independent", ClosureReconstructionKeepsRawLatchIndependent);
+        Run("closure reconstruction distinguishes slope from sample sensitivity", ClosureReconstructionMeasuresSensitivity);
         Run("closure reconstruction requires five fit points", ClosureReconstructionRequiresFiveFitPoints);
         Run("closure reconstruction requires five distinct timestamps", ClosureReconstructionRequiresDistinctTimestamps);
         Run("closure reconstruction never extrapolates before its history", ClosureReconstructionRequiresEvaluationBracket);
@@ -3169,6 +3172,74 @@ internal static class Program
             frozenWithoutYawBank.ReconstructedClosureFpm,
             1e-10,
             "v1 deliberately omits omega-Y yaw-bank term");
+    }
+
+    private static void ClosureReconstructionMeasuresSensitivity()
+    {
+        const double contact = .010;
+        var times = new[] { -244, -213, -160, -129, -98, -81, -33 };
+        TouchdownResult Analyze(int[] milliseconds, Func<double, double> terrain,
+            TelemetryDecisionJournal? journal = null, double clockOrigin = 0)
+        {
+            var samples = SparseReconstructionSamples(milliseconds.Length);
+            for (var i = 0; i < samples.Count; i++)
+            {
+                var sample = samples[i];
+                if (!sample.OnGround) sample.SimulationTimeSeconds = contact + milliseconds[i] / 1000.0;
+                var t = sample.SimulationTimeSeconds - contact;
+                sample.AnalysisTimeSeconds = clockOrigin + contact + t;
+                sample.GroundAltitudeFeet = 100 + terrain(t);
+                sample.PlaneAltitudeFeet = 110 - 4 * t;
+                sample.VelocityWorldYFps = -4;
+                sample.RotationVelocityBodyXRadiansPerSecond = 0;
+            }
+            return TouchdownAnalysis.Analyze(samples, new TouchdownAnalysisOptions
+            {
+                LongitudinalMainGearArmFeet = -8,
+                RecoverLongitudinalMainGearArmFromTelemetry = false,
+                DecisionJournal = journal,
+            }).Single();
+        }
+
+        foreach (var slope in new[] { -1.0, 0.0, 1.0 })
+        {
+            // A quadratic height profile has a known derivative at tc - 75 ms.
+            foreach (var curvature in new[] { 0.0, 2.0 })
+            {
+                var result = Analyze(times, t => slope * t + curvature * t * t);
+                var terrainRate = 60 * (slope - .150 * curvature);
+                Near(terrainRate, result.ReconstructedTerrainFpm, 1e-6, "surface derivative on a smooth runway");
+                Near(240 + terrainRate, result.ReconstructedClosureFpm, 1e-6, "closure on a smooth runway");
+                Near(10, result.ClosureReconstructionUncertaintyFpm, 1e-9, "smooth slope keeps the primary band");
+            }
+        }
+
+        static double Step(double t) => t >= -.110 ? .25 : 0;
+        var journal = new TelemetryDecisionJournal();
+        var step = Analyze(times, Step, journal);
+        var omitted = Analyze(times.Where(t => t != -129).ToArray(), Step);
+        Near(136.658946, step.ReconstructedTerrainFpm, 1e-5, "full fit retains the measured step");
+        Near(101.628442, omitted.ReconstructedTerrainFpm, 1e-5, "independent shortened fit");
+        Near(36, step.ClosureReconstructionUncertaintyFpm, 1e-9, "band covers the largest shift rounded outwards");
+        Near(240, step.InertialVerticalFpm, 1e-6, "inertial rate is independent of terrain");
+        Near(280, step.LatchedNormalFpm, 1e-6, "latch is independent of the fit");
+        var details = journal.Snapshot().Entries.Single(e => e.Code == "quadratic_fit_accepted").Details;
+        Near(step.ReconstructedClosureFpm - omitted.ReconstructedClosureFpm,
+            details["precontact_sensitivity_fpm"], 1e-6, "unrounded displacement in the journal");
+        Near(5, details["precontact_refit_count"], 0, "fixed window endpoints");
+
+        var boundary = new[] { -240, -230, -210, -140, -60, -15 };
+        foreach (var origin in new[] { 0.0, 40000.0 })
+            Near(57, Analyze(boundary, Step, clockOrigin: origin).ClosureReconstructionUncertaintyFpm,
+                1e-9, "a 150 ms gap qualifies at either clock origin");
+        var gap = Analyze(new[] { -240, -230, -225, -140, -34, -15 }, Step);
+        Near(10, gap.ClosureReconstructionUncertaintyFpm, 1e-9, "a 191 ms gap disqualifies the largest shift");
+        var sparse = new TelemetryDecisionJournal();
+        var five = Analyze(new[] { -244, -160, -129, -98, -33 }, Step, sparse);
+        Near(10, five.ClosureReconstructionUncertaintyFpm, 1e-9, "five samples retain the empirical band");
+        var fiveDetails = sparse.Snapshot().Entries.Single(e => e.Code == "quadratic_fit_accepted").Details;
+        Near(0, fiveDetails["precontact_refit_count"], 0, "no admissible omission");
+        Equal(false, fiveDetails.ContainsKey("precontact_sensitivity_fpm"), "unmeasured sensitivity is unavailable");
     }
 
     private static void ClosureReconstructionRequiresGeometry()

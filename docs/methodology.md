@@ -571,10 +571,9 @@ pitch arm; the independent airborne datum correction `D` is still required.
 Its quality score uses conservative refit agreement multiplied by the existing
 datum agreement and phase coverage; it is not an error probability. Calibration
 reports loaded-wheel observations separately from main-only observations.
-New spatial-arm reconstructions use the existing fallback reporting band of
-`+/-15 fpm`; this is an engineering band, not a measured confidence interval for
-every supported aircraft. Existing reconstructions and configured arms retain
-their established bands and priority.
+Spatial-arm reconstructions use the fallback reporting minimum of
+`+/-15 fpm`. Existing reconstructions and configured arms retain their
+established minimum bands and priority.
 
 The journal distinguishes `conflicting_spatial_roles`, `unstable_spatial_arm`
 (including refit displacement, main-axis separation and compression-sign
@@ -603,9 +602,9 @@ identifiability check. Each refitted arm must differ from the full fit by no
 more than 5 ft. The datum offset is held fixed, so these are also differences
 in final longitudinal arm. These are conservative engineering acceptance limits,
 not a statistical confidence interval or proof of physical gear roles. This
-multi-main inference retains the multi-bogie `+/-50 fpm` reporting band when the
+multi-main inference retains the multi-bogie `+/-50 fpm` minimum when the
 arm is recovered from telemetry. Ordinary layouts retain their `+/-10/15 fpm`
-bands. The established arm paths and verified configured geometry do not
+minimum bands. The established arm paths and verified configured geometry do not
 acquire this extra refit gate.
 
 The fallback quality value summarizes pitch/compression separation, phase
@@ -918,13 +917,27 @@ not guaranteed accuracy. Timing and model structure were investigated on much of
 the same material. Leave-one-capture-out and nested model-selection checks imply
 a more honest expectation of roughly 4--5 fpm for an ordinary primary contact.
 
-The experimental detail therefore uses a conservative `+/-10 fpm` band only for
+The longitudinal model uses a minimum band of `+/-10 fpm` only for
 a non-bouncing primary contact with compression-derived timing and the ordinary
-two-main topology. It uses `+/-15 fpm` for a bounce, last-airborne timing
+two-main topology. Its minimum is `+/-15 fpm` for a bounce, last-airborne timing
 fallback, ordinary three-main topology, or a multi-bogie topology whose readable
 flight model supplied the arm. A clustered multi-bogie topology whose arm had to
-be recovered from telemetry retains `+/-50 fpm`: the rollout fit is sensitive to
+be recovered from telemetry retains a minimum of `+/-50 fpm` because the rollout fit is sensitive to
 which truck settles during derotation.
+
+To measure sensitivity to individual frames, v1 refits all five channels
+with each interior observation omitted in turn. Both endpoints, contact time,
+gear arm and repaired terrain heights stay fixed. Each trial needs at least
+five distinct times, a gap of at most 150 ms across the omission and a valid
+fit at the same evaluation time. The reported band covers the largest absolute
+change in total closure, rounded up to whole fpm, with the empirical minimum
+above. The central value and its components always use the full fit.
+
+The decision journal records the number of eligible trials in
+`precontact_refit_count` and the unrounded maximum in `precontact_sensitivity_fpm`.
+When no trial qualifies, the empirical band stands and the journal omits the
+sensitivity. A wide v1 band alone does not reject the estimate. Point models
+use their own acceptance checks. Previously saved records retain their bands.
 
 The clustered-wheel classification is retained independently of the size of its
 first contact group. The iniBuilds A380 capture has only two early channels,
