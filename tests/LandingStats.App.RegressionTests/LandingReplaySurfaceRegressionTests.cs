@@ -12,8 +12,98 @@ namespace LandingStats.App.RegressionTests;
 
 internal static class LandingReplaySurfaceRegressionTests
 {
+    public static void HoverAndDrift()
+    {
+        var noise = new Random(26);
+        LandingRecord Track(int count, double step)
+        {
+            var record = new LandingRecord();
+            for (var i = 0; i < count; i++)
+            {
+                var angle = noise.NextDouble() * 2 * Math.PI;
+                record.Series.Add(new LandingSeriesPoint
+                {
+                    TimeSeconds = i / 30d, HeadingTrueDegrees = i % 360,
+                    LatitudeDegrees = (step * i + .001 * Math.Cos(angle)) / 110574,
+                    LongitudeDegrees = .001 * Math.Sin(angle) / 111319,
+                    PlaneAltitudeFeet = 1000 + (count - i) * .01, GroundAltitudeFeet = 1000 + i * .0001
+                });
+            }
+            return record;
+        }
+
+        foreach (var count in new[] { 300, 1200 })
+        {
+            Require(LandingReplayTrack.TryCreate(Track(count, 0), out var hover), "noisy hover fixture");
+            var still = ReplaySurfaceGeometry.Build(hover!, null);
+            Require(still.Terrain.TriangleIndices.Count == 0 && !still.HeightAt(1, 0).HasValue,
+                "Position noise, yaw and vertical motion cannot establish a horizontal ground strip.");
+            var runway = ReplaySurfaceGeometry.Build(hover!, Runway(0));
+            Require(runway.Terrain.TriangleIndices.Count == 0 && runway.Pavement.TriangleIndices.Count > 0 &&
+                runway.HeightAt(0, 0).HasValue, "A stationary track still contributes runway observations.");
+
+            Require(LandingReplayTrack.TryCreate(Track(count, .6), out var moving), "moving fixture");
+            var terrain = ReplaySurfaceGeometry.Build(moving!, null);
+            Require(terrain.Terrain.TriangleIndices.Count == (count - 1) * 6, "Moving terrain lost recorded stations.");
+            var middle = moving!.Frames[count / 2].Ground;
+            Near(terrain.HeightAt(middle.X, middle.Z)!.Value, middle.Y, 1e-8, "observed slope at a moving station");
+        }
+
+        // The slow drift spans many interpolation windows. Its individual steps
+        // are below the spatial resolution, while the actual recording has no gap.
+        Require(LandingReplayTrack.TryCreate(Track(1200, .00005), out var drift), "slow drift fixture");
+        Require(ReplaySurfaceGeometry.Build(drift!, null).HeightAt(0, -.03).HasValue,
+            "Sub-resolution movement must accumulate across continuously observed frames.");
+        var mixed = Track(1200, 0);
+        mixed.Series[0].LatitudeDegrees = -1d / 110574;
+        mixed.Series[599].LatitudeDegrees = 1d / 110574;
+        foreach (var point in mixed.Series.Skip(600)) { point.TimeSeconds += 1; point.LatitudeDegrees += 50d / 110574; }
+        mixed.Series[1199].LatitudeDegrees = 51d / 110574;
+        Require(LandingReplayTrack.TryCreate(mixed, out var gapped), "hover with a gap fixture");
+        var separated = ReplaySurfaceGeometry.Build(gapped!, null);
+        Require(separated.Terrain.TriangleIndices.Count == 3 * 6 && separated.HeightAt(0, -1.5).HasValue &&
+            !separated.HeightAt(0, -25).HasValue && separated.HeightAt(0, -51.5).HasValue,
+            "Hover must neither disconnect incoming and outgoing strips nor bridge a gap.");
+    }
+
+    private static void ClearanceMatchesAllTyreVertices()
+    {
+        var record = Record(0, new[] { -30d, -16, -14, -5, 0, 1, 2, 4, 6, 12, 16, 25 }, 0);
+        foreach (var point in record.Series)
+        {
+            point.BankDegrees = 8 * Math.Sin(point.TimeSeconds * 5);
+            point.PitchDegrees = -3;
+            point.GroundAltitudeFeet += 1.5 * Math.Cos(point.TimeSeconds * 14);
+        }
+        Require(LandingReplayTrack.TryCreate(record, out var track), "tyre clearance fixture");
+        var runway = Runway(0);
+        runway.WidthMeters = 6; // main tyres straddle the clipped pavement edge
+        foreach (var pavement in new RunwayFacility?[] { null, runway })
+        {
+            var surface = ReplaySurfaceGeometry.Build(track!, pavement);
+            var gear = new ReplayGearState();
+            var registration = new ReplayGearRegistrationModel(gear, track!, surface, 0);
+            foreach (var frame in track!.Frames)
+            {
+                Require(track.TrySample(frame.TimeSeconds, out var pose), "measured tyre pose");
+                foreach (var leg in gear.Legs)
+                {
+                    leg.SetExtension(.4);
+                    var expected = leg.TyrePoints.Min(vertex =>
+                    {
+                        var local = new LandingStats.App.ReplayMath.Vector3D(vertex.X, vertex.Y - leg.Extension, vertex.Z);
+                        var world = pose.Position + pose.Orientation.Transform(local);
+                        return world.Y - (surface.HeightAt(world.X, world.Z) ?? pose.Ground.Y);
+                    });
+                    Near(registration.ClearanceAt(leg, pose), expected, 1e-10, "minimum across all rotated tyre vertices");
+                }
+            }
+        }
+    }
+
     public static void RunAll()
     {
+        ClearanceMatchesAllTyreVertices();
         var glyphTransparencyChecked = false;
         foreach (var airport in new[] { "TEST", "KJFK" })
         foreach (var heading in new[] { 0d, 75.1, 240d })

@@ -4,6 +4,13 @@ All notable changes to MSFS Landing Stats are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-28
+
+### Fixed
+
+- Reports for landings with little horizontal movement could remain unfinished and cause high CPU usage after every restart.
+- Touchdown details could understate uncertainty in surface-relative closure when a single frame had a large effect on the estimate.
+
 ## [1.0.2] - 2026-12-17
 
 ### Fixed

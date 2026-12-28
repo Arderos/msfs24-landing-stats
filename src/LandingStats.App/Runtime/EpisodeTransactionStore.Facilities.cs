@@ -83,6 +83,31 @@ internal sealed partial class EpisodeTransactionStore
         if (gzip.ReadByte() != -1) throw new InvalidDataException("Trailing facility data.");
         return new RuntimeFinalFacilities(data.Id, data.Facilities.Restore(data.Ordinal, approach), data.Decisions.Restore().Snapshot());
     }
+    public ProcessedEpisode? PrepareReport(EpisodeWorkManifest manifest, LandingRepository repository, object repositoryGate)
+    {
+        using var change = Acquire(manifest);
+        if (manifest.Stage >= EpisodeWorkStage.ReportReady) return ReadReport(manifest);
+        RequireStage(manifest, EpisodeWorkStage.HistorySaved);
+        if (string.IsNullOrEmpty(manifest.FacilityHash)) throw new InvalidOperationException("Final facilities are not committed.");
+        var path = PathFor(manifest.Id, "report.json");
+        // A crash between publication and the stage marker must not reassign
+        // an existing report to a different engine.
+        if (File.Exists(path))
+        {
+            ReadAnalysis(manifest);
+            ReadFacilities(manifest);
+            return CommitPublishedReport(manifest, path, repository, repositoryGate);
+        }
+        // Keep detection, geometry and history pinned to the original engine.
+        // Only a timed-out finalization can opt into the updated report code.
+        if (manifest.DeadlineCount > 0 && manifest.EngineFor(finalReport: true) != Engine)
+        {
+            manifest.ReportEngine = Engine;
+            Save(manifest);
+        }
+        return null;
+    }
+
     public ProcessedEpisode CommitReport(EpisodeWorkManifest manifest, ProcessedEpisode result, LandingRepository repository, object repositoryGate)
     {
         using var change = Acquire(manifest);
@@ -91,13 +116,19 @@ internal sealed partial class EpisodeTransactionStore
         var path = PathFor(manifest.Id, "report.json");
         if (!File.Exists(path)) DurableFile.WriteJson(path, new EpisodeAnalysisData
         {
-            Id = manifest.Id, Engine = manifest.Engine, InputHash = manifest.InputHash, FacilityHash = manifest.FacilityHash, GeometryHash = manifest.GeometryHash,
+            Id = manifest.Id, Engine = manifest.Engine, ReportEngine = manifest.ReportEngine,
+            InputHash = manifest.InputHash, FacilityHash = manifest.FacilityHash, GeometryHash = manifest.GeometryHash,
             ReplayLike = result.ReplayLike, Airports = result.AirportFacilities.ToArray(), Records = result.Records.Select(LandingRecordFile.FromRecord).ToArray(),
             Decisions = DecisionPersistenceData.Capture(result.Decisions)
         });
+        return CommitPublishedReport(manifest, path, repository, repositoryGate);
+    }
+
+    private ProcessedEpisode CommitPublishedReport(EpisodeWorkManifest manifest, string path, LandingRepository repository, object repositoryGate)
+    {
         var committed = ReadAnalysisFile(manifest, path, report: true);
         LandingSiteMetadataPersistence.Save(repository, repositoryGate, committed.Records);
-        manifest.ReportHash = Hash(path); manifest.Stage = EpisodeWorkStage.ReportReady; Save(manifest);
+        manifest.ReportHash = Hash(path); manifest.Stage = EpisodeWorkStage.ReportReady; manifest.DeadlineCount = 0; Save(manifest);
         return committed;
     }
     public ProcessedEpisode ReadReport(EpisodeWorkManifest manifest)

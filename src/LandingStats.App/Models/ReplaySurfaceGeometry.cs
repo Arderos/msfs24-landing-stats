@@ -17,6 +17,10 @@ internal sealed class ReplaySurfaceGeometry
 {
     internal const double MarkingLiftMeters = .035;
     private const double HeightCellMeters = 20;
+    private const double BarycentricTolerance = 1e-8;
+    // Both endpoints can vary around one unresolved location. Only orient
+    // a cross section once their horizontal uncertainty discs are disjoint.
+    private static readonly double TerrainStationMeters = 2 * TelemetryPoseResolution.HorizontalMeters;
     private readonly Dictionary<(int X, int Z), List<int>> _heightCells = new Dictionary<(int, int), List<int>>();
     private readonly List<HeightTriangle> _heightTriangles = new List<HeightTriangle>();
     private readonly List<HeightTriangle> _largeHeightTriangles = new List<HeightTriangle>();
@@ -24,6 +28,7 @@ internal sealed class ReplaySurfaceGeometry
     internal RunwayProfile? Profile => _profile;
     public ReplaySurfaceMesh Terrain { get; } = new ReplaySurfaceMesh();
     public ReplaySurfaceMesh Pavement { get; } = new ReplaySurfaceMesh();
+    internal double HeightUpperBound { get; private set; } = double.NegativeInfinity;
 
     public static ReplaySurfaceGeometry Build(LandingReplayTrack track, RunwayFacility? runway, TelemetryDecisionJournal? journal = null)
     {
@@ -32,29 +37,7 @@ internal sealed class ReplaySurfaceGeometry
             ? new RunwayProfile(track, runway, journal) : null;
         if (profile == null) journal?.Record(0, "replay.surface", "observed_ground_only", "No valid non-water runway geometry; render only the neutral observed-ground strip.");
         result._profile = profile;
-        var sides = new Vector3D[track.Frames.Count];
-        for (var i = 0; i < sides.Length; i++)
-        {
-            var frame = track.Frames[i];
-            var previous = i > 0 && frame.TimeSeconds - track.Frames[i - 1].TimeSeconds <= LandingReplayTrack.MaximumInterpolationGapSeconds ? track.Frames[i - 1] : frame;
-            var next = i + 1 < sides.Length && track.Frames[i + 1].TimeSeconds - frame.TimeSeconds <= LandingReplayTrack.MaximumInterpolationGapSeconds ? track.Frames[i + 1] : frame;
-            var side = Vector3D.CrossProduct(next.Ground - previous.Ground, new Vector3D(0, 1, 0));
-            if (side.LengthSquared < 1e-12)
-            {
-                var heading = frame.Sample.HeadingTrueDegrees!.Value * Math.PI / 180;
-                side = new Vector3D(Math.Cos(heading), 0, Math.Sin(heading));
-            }
-            side.Normalize(); sides[i] = side * 100;
-        }
-        for (var i = 1; i < sides.Length; i++)
-        {
-            var a = track.Frames[i - 1]; var b = track.Frames[i];
-            if (b.TimeSeconds - a.TimeSeconds > LandingReplayTrack.MaximumInterpolationGapSeconds) continue;
-            var leftA = a.Ground - sides[i - 1]; var rightA = a.Ground + sides[i - 1];
-            var leftB = b.Ground - sides[i]; var rightB = b.Ground + sides[i];
-            AddTerrain(result.Terrain, new[] { leftA, rightA, rightB }, profile);
-            AddTerrain(result.Terrain, new[] { leftA, rightB, leftB }, profile);
-        }
+        AddTerrainSegments(result.Terrain, track.Frames, profile);
         if (profile != null)
         {
             var stations = new[] { -profile.HalfLength, profile.HalfLength }.Concat(profile.Stations).Distinct().OrderBy(s => s).ToArray();
@@ -66,6 +49,56 @@ internal sealed class ReplaySurfaceGeometry
             new Dictionary<string, double> { ["terrain_triangles"] = result.Terrain.TriangleIndices.Count / 3,
                 ["pavement_triangles"] = result.Pavement.TriangleIndices.Count / 3, ["marking_lift_m"] = MarkingLiftMeters });
         return result;
+    }
+
+    private static void AddTerrainSegments(ReplaySurfaceMesh mesh, IReadOnlyList<LandingReplayFrame> frames, RunwayProfile? profile)
+    {
+        var stations = new List<LandingReplayFrame>(frames.Count);
+        for (var i = 0; i < frames.Count; i++)
+        {
+            var frame = frames[i];
+            // Continuity belongs to the original frames. Distance from the
+            // last accepted station accumulates real drift even at low speed.
+            if (i > 0 && frame.TimeSeconds - frames[i - 1].TimeSeconds > LandingReplayTrack.MaximumInterpolationGapSeconds)
+            {
+                AddTerrainSegment(mesh, stations, profile);
+                stations.Clear();
+            }
+            if (stations.Count > 0)
+            {
+                var delta = frame.Ground - stations[stations.Count - 1].Ground;
+                if (delta.X * delta.X + delta.Z * delta.Z <= TerrainStationMeters * TerrainStationMeters) continue;
+            }
+            stations.Add(frame);
+        }
+        AddTerrainSegment(mesh, stations, profile);
+    }
+
+    private static void AddTerrainSegment(ReplaySurfaceMesh mesh, IReadOnlyList<LandingReplayFrame> stations, RunwayProfile? profile)
+    {
+        if (stations.Count < 2) return;
+        var previousSide = new Vector3D();
+        for (var i = 0; i < stations.Count; i++)
+        {
+            var frame = stations[i];
+            var previous = i > 0 ? stations[i - 1] : frame;
+            var next = i + 1 < stations.Count ? stations[i + 1] : frame;
+            var side = Vector3D.CrossProduct(next.Ground - previous.Ground, new Vector3D(0, 1, 0));
+            if (side.LengthSquared < 1e-12)
+            {
+                var heading = frame.Sample.HeadingTrueDegrees!.Value * Math.PI / 180;
+                side = new Vector3D(Math.Cos(heading), 0, Math.Sin(heading));
+            }
+            side.Normalize(); side *= 100;
+            if (i > 0)
+            {
+                var leftA = previous.Ground - previousSide; var rightA = previous.Ground + previousSide;
+                var leftB = frame.Ground - side; var rightB = frame.Ground + side;
+                AddTerrain(mesh, new[] { leftA, rightA, rightB }, profile);
+                AddTerrain(mesh, new[] { leftA, rightB, leftB }, profile);
+            }
+            previousSide = side;
+        }
     }
 
     /// <summary>The rendered pavement/terrain height, excluding decorative paint. Missing ground stays missing.</summary>
@@ -118,6 +151,16 @@ internal sealed class ReplaySurfaceGeometry
 
     private void IndexTerrainHeights()
     {
+        // HeightAt queries the analytic pavement even if a very narrow strip
+        // has no drawable faces. Include that profile independently.
+        HeightUpperBound = _profile?.MaximumHeight ?? double.NegativeInfinity;
+        if (Terrain.Positions.Count != 0)
+        {
+            var highest = Terrain.Positions.Max(p => p.Y);
+            var range = highest - Terrain.Positions.Min(p => p.Y);
+            // Two barycentric weights may be slightly negative at an edge.
+            HeightUpperBound = Math.Max(HeightUpperBound, highest + 2 * BarycentricTolerance * Math.Max(1, range));
+        }
         // Build once, then tyre queries only examine local faces rather than
         // scanning the full landing at every animation frame.
         for (var i = 0; i < Terrain.TriangleIndices.Count; i += 3)
@@ -161,7 +204,7 @@ internal sealed class ReplaySurfaceGeometry
             if (x < MinX || x > MaxX || z < MinZ || z > MaxZ) return null;
             var u = ((_b.Z - _c.Z) * (x - _c.X) + (_c.X - _b.X) * (z - _c.Z)) / _determinant;
             var v = ((_c.Z - _a.Z) * (x - _c.X) + (_a.X - _c.X) * (z - _c.Z)) / _determinant;
-            if (u < -1e-8 || v < -1e-8 || u + v > 1 + 1e-8) return null;
+            if (u < -BarycentricTolerance || v < -BarycentricTolerance || u + v > 1 + BarycentricTolerance) return null;
             return u * _a.Y + v * _b.Y + (1 - u - v) * _c.Y;
         }
     }
@@ -221,6 +264,7 @@ internal sealed class ReplaySurfaceGeometry
         private readonly (double Station, double Height)[] _samples;
         public double HalfLength { get; }
         public double HalfWidth { get; }
+        public double MaximumHeight => _samples.Length == 0 ? _center.Y : _samples.Max(p => p.Height);
         public IEnumerable<double> Stations => _samples.Select(p => p.Station);
 
         public RunwayProfile(LandingReplayTrack track, RunwayFacility runway, TelemetryDecisionJournal? journal)

@@ -70,7 +70,7 @@ internal sealed class AnalysisWorkerRole : IWorkerRole
                 return new AnalysisResultMessage(request.Job, EpisodeTransactionStore.Hash(recovered), new FileInfo(recovered).Length);
             }
             var store = new EpisodeTransactionStore(request.InputRoot, request.Engine); var manifest = store.Read(request.Episode);
-            store.RequireEngine(manifest); var input = store.ReadInputs(manifest);
+            store.RequireEngine(manifest, request.FinalizeReport); var input = store.ReadInputs(manifest);
             if (request.Operation == AnalysisOperation.ResolveGeometry || request.Operation == AnalysisOperation.ResolvePreparedGeometry)
             {
                 var geometryResolver = input.Episode.IsDiagnosticOnly ? new FlightModelGeometryResolver(Array.Empty<string>(), false) :
@@ -95,6 +95,7 @@ internal sealed class AnalysisWorkerRole : IWorkerRole
             DurableFile.WriteJson(path, new EpisodeAnalysisData
             {
                 Id = manifest.Id, Engine = manifest.Engine, InputHash = manifest.InputHash, ReplayLike = result.ReplayLike,
+                ReportEngine = request.FinalizeReport ? manifest.ReportEngine : null,
                 FacilityHash = request.FinalizeReport ? manifest.FacilityHash : "",
                 GeometryHash = manifest.GeometryHash,
                 Airports = result.AirportFacilities.ToArray(), Records = result.Records.Select(LandingRecordFile.FromRecord).ToArray(),

@@ -493,6 +493,8 @@ public static partial class TouchdownAnalysis
                 {
                     ["longitudinal_arm_feet"] = contactArmFeet,
                     ["fit_point_count"] = reconstructed ? reconstruction.FitPointCount : 0,
+                    ["precontact_refit_count"] = reconstructed ? reconstruction.RefitCount : double.NaN,
+                    ["precontact_sensitivity_fpm"] = reconstruction.PrecontactSensitivityFpm ?? double.NaN,
                     ["closure_fpm"] = reconstructed ? reconstruction.ClosureFpm : double.NaN
                 });
             Record("impact_window", impact.Status.ToString(),

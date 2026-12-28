@@ -201,10 +201,14 @@ internal sealed class ReplayGearRegistrationModel
     private double ClearanceAt(ReplayGearState.Leg leg, Matrix3D matrix, LandingReplayPose pose, double extension)
     {
         var min = double.PositiveInfinity;
-        foreach (var vertex in leg.TyrePoints)
+        var highest = Math.Max(_surface.HeightUpperBound, pose.Ground.Y);
+        foreach (var vertex in leg.ClearancePoints)
         {
             var local = vertex; local.Y -= extension;
             var world = matrix.Transform(local);
+            // Even the highest possible support cannot improve the minimum.
+            // This also bounds work over dense, slowly moving ground tracks.
+            if (world.Y - highest >= min) continue;
             // Outside the displayed surface use the sampled ground datum only
             // for this symbolic gear, never to create extra scenery geometry.
             var height = _surface.HeightAt(world.X, world.Z) ?? pose.Ground.Y;

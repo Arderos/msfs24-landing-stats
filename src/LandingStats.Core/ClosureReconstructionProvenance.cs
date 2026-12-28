@@ -26,6 +26,9 @@ internal static class ClosureReconstructionProvenance
             else if (interpolatedContact && contactNumber == 1 && double.IsPositiveInfinity(exclusiveEnd) && topology.MainContactPointCount == 2)
                 uncertainty = TouchdownClosureReconstruction.PrimaryUncertaintyFpm;
         }
-        result.ClosureReconstructionUncertaintyFpm = uncertainty;
+        // Keep the empirical floor. Whole-fpm reporting must cover the measured shift.
+        result.ClosureReconstructionUncertaintyFpm = estimate.PrecontactSensitivityFpm is double sensitivity
+            ? Math.Max(uncertainty, Math.Ceiling(sensitivity))
+            : uncertainty;
     }
 }

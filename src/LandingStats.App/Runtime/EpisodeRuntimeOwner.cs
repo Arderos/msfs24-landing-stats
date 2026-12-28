@@ -70,20 +70,25 @@ internal sealed class EpisodeRuntimeOwner
                     var now = Stopwatch.GetTimestamp();
                     if (_terminal.Contains(id) || _suspended.Contains(id)) continue;
                     if (_retry.TryGetValue(id, out var previous) && now < previous.After) continue;
-                    var metadataRead = false;
+                    EpisodeWorkManifest? manifest = null;
+                    var timeouts = previous?.Timeouts ?? 0;
+                    var attempt = CancellationToken.None;
                     try
                     {
                         if (_store.HasFailed(id)) { _terminal.Add(id); continue; }
-                        var manifest = _store.ReadForRecovery(id, out _);
+                        manifest = _store.ReadForRecovery(id, out _);
                         if (manifest == null) { _retry.Remove(id); Recovered?.Invoke(id); continue; }
-                        metadataRead = true;
                         if (manifest.IsFailed || _store.HasFailed(id)) { _terminal.Add(id); continue; }
                         if (manifest.Stage == EpisodeWorkStage.Completed) { _retry.Remove(id); _terminal.Add(id); Recovered?.Invoke(id); continue; }
                         if (manifest.Stage < EpisodeWorkStage.InputsCommitted) { _retry.Remove(id); Recovered?.Invoke(id); continue; }
+                        // Allow one recovery attempt on startup even at the limit.
+                        // Retain the local count across diagnostic write errors.
+                        timeouts = Math.Max(timeouts, manifest.DeadlineCount.GetValueOrDefault());
                         owner.Progress(false, DependencyWait.Storage);
                         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(owner.CancellationToken);
                         deadline.CancelAfter(_attemptTimeout);
-                        var operation = AdvanceAsync(id, deadline.Token);
+                        attempt = deadline.Token;
+                        var operation = AdvanceAsync(id, attempt);
                         while (!operation.IsCompleted)
                         {
                             owner.Progress(false, DependencyWait.Storage, oldestPendingQpc: now, operationId: id);
@@ -104,19 +109,28 @@ internal sealed class EpisodeRuntimeOwner
                         error is SerializationException || error is ArgumentException || error is InvalidOperationException ||
                         error is OperationCanceledException && !owner.CancellationToken.IsCancellationRequested)
                     {
-                        var count = Math.Min(20, (previous?.Count ?? 0) + 1);
-                        var timeouts = error is OperationCanceledException ? (previous?.Timeouts ?? 0) + 1 : 0;
-                        _retry[id] = new Retry(count, timeouts, Stopwatch.GetTimestamp() + (long)(Math.Min(30, Math.Pow(2, count - 1)) * Stopwatch.Frequency));
-                        var terminal = metadataRead && count >= 5 && !(error is UnauthorizedAccessException) && !(error is OperationCanceledException) &&
+                        var timedOut = error is OperationCanceledException && attempt.IsCancellationRequested;
+                        if (timedOut) timeouts = Math.Min(EpisodeTransactionStore.MaximumDeadlines, timeouts + 1);
+                        // Deadlines must never contribute to a terminal failure.
+                        var count = timedOut ? 0 : Math.Min(20, (previous?.Count ?? 0) + 1);
+                        var terminal = manifest != null && count >= 5 && !(error is UnauthorizedAccessException) && !(error is OperationCanceledException) &&
                             (!(error is IOException) || error.GetType().Name == "AnalysisJobException");
-                        try { if (metadataRead) _store.Fail(id, error, terminal); }
-                        catch (Exception storageError) when (storageError is IOException || storageError is UnauthorizedAccessException)
+                        try
+                        {
+                            if (timedOut && manifest != null)
+                            {
+                                _store.RecordFailure(manifest, error, deadlineCount: timeouts);
+                                timeouts = manifest.DeadlineCount.GetValueOrDefault();
+                            }
+                            else if (manifest != null) _store.Fail(id, error, terminal);
+                        }
+                        catch (Exception storageError) when (storageError is IOException || storageError is UnauthorizedAccessException ||
+                            storageError is InvalidDataException || storageError is SerializationException)
                         { Failed?.Invoke(id, error.Message + "; diagnostic persistence: " + storageError.Message); }
+                        var backoff = Math.Min(30, Math.Pow(2, (timedOut ? timeouts : count) - 1));
+                        _retry[id] = new Retry(count, timeouts, Stopwatch.GetTimestamp() + (long)(backoff * Stopwatch.Frequency));
                         if (terminal) _terminal.Add(id);
-                        // A deadline says nothing about input validity. Preserve the
-                        // transaction for restart recovery, but stop spending this
-                        // session's bounded retry budget on the same slow episode.
-                        var suspended = timeouts >= 5;
+                        var suspended = timedOut && timeouts >= EpisodeTransactionStore.MaximumDeadlines;
                         if (suspended) _suspended.Add(id);
                         Failed?.Invoke(id, suspended ? "Analysis retry budget exhausted after repeated timeouts; inputs retained for retry on the next application start. " + error : error.ToString());
                     }
